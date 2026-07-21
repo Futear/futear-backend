@@ -20,12 +20,12 @@ app.set("trust proxy", 1);
 
 const DEBUG = process.env.DEBUG_LOGS === "true";
 
-const allowedOrigins = [
-  "https://futcuervo.com",
-  "https://www.futcuervo.com",
-  "http://localhost:3000",
-  "http://localhost:3001",
-].filter(Boolean);
+const allowedOrigins = (
+  process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:3001"
+)
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
 
 app.use(
   cors({
