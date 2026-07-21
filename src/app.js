@@ -1,0 +1,95 @@
+import dotenv from "dotenv";
+
+dotenv.config({ override: true });
+import express from "express";
+import cookieParser from "cookie-parser";
+import cors from "cors";
+import compression from "compression";
+
+import connectDB from "./config/db.js";
+
+import gameContentRoutes from "./routes/gameContentRoutes.js";
+import datasetsRoutes from "./routes/datasetsRoutes.js";
+import searchRoutes from "./routes/searchRoutes.js";
+
+const app = express();
+
+connectDB();
+
+app.set("trust proxy", 1);
+
+const DEBUG = process.env.DEBUG_LOGS === "true";
+
+const allowedOrigins = [
+  "https://futcuervo.com",
+  "https://www.futcuervo.com",
+  "http://localhost:3000",
+  "http://localhost:3001",
+].filter(Boolean);
+
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+  }),
+);
+
+app.use(cookieParser());
+
+app.use(
+  compression({
+    level: 6,
+    threshold: 1024,
+    filter: (req, res) => {
+      if (req.headers["x-no-compression"]) {
+        return false;
+      }
+
+      return compression.filter(req, res);
+    },
+  }),
+);
+
+app.use(express.json());
+
+app.use((req, res, next) => {
+  if (DEBUG) {
+    console.log(`[API] ${req.method} ${req.path}`);
+  }
+
+  next();
+});
+
+app.use("/api/players", searchRoutes);
+
+app.use("/api/datasets", datasetsRoutes);
+
+app.use("/api/game-contents", gameContentRoutes);
+
+app.get("/", (req, res) => {
+  res.send("🚀 Futear Backend");
+});
+
+app.use((req, res) => {
+  if (DEBUG) {
+    console.log(`[404] ${req.method} ${req.path}`);
+  }
+
+  res.status(404).json({
+    error: "Route not found",
+  });
+});
+
+app.use((err, req, res, next) => {
+  console.error("[SERVER ERROR]", {
+    message: err.message,
+    path: req.path,
+    method: req.method,
+  });
+
+  res.status(500).json({
+    error: "Internal server error",
+  });
+});
+
+export default app;
