@@ -2,38 +2,56 @@ import mongoose from "mongoose";
 
 const { Schema, model, models } = mongoose;
 
-const TitleReferenceSchema = new Schema(
+/* ================= ACHIEVEMENTS ================= */
+
+const EntityAchievementSchema = new Schema(
   {
-    titleId: {
+    achievementId: {
       type: Schema.Types.ObjectId,
-      ref: "Title",
+      ref: "Achievement",
+      default: null,
     },
 
-    titleName: String,
+    // Nombre original del título obtenido.
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+    },
 
-    season: String,
+    // Temporada, por ejemplo "2022/23" o "2023".
+    season: {
+      type: String,
+      trim: true,
+    },
 
-    competitionId: {
-      type: Schema.Types.ObjectId,
-      ref: "Competition",
+    year: {
+      type: Number,
+      min: 1800,
+      max: 2200,
+    },
+
+    count: {
+      type: Number,
+      min: 1,
+      default: 1,
+    },
+
+    source: {
+      type: String,
+      default: "transfermarkt",
+      trim: true,
+    },
+
+    sourceData: {
+      type: Schema.Types.Mixed,
+      default: undefined,
     },
   },
   { _id: false },
 );
 
-const AwardReferenceSchema = new Schema(
-  {
-    awardId: {
-      type: Schema.Types.ObjectId,
-      ref: "Award",
-    },
-
-    awardName: String,
-
-    season: String,
-  },
-  { _id: false },
-);
+/* ================= CLUB ================= */
 
 const ClubSchema = new Schema(
   {
@@ -100,6 +118,12 @@ const ClubSchema = new Schema(
       sparse: true,
     },
 
+    // Títulos obtenidos por este club.
+    achievements: {
+      type: [EntityAchievementSchema],
+      default: [],
+    },
+
     totalPoints: {
       type: Number,
       default: 0,
@@ -126,6 +150,24 @@ ClubSchema.index({
   country: 1,
   leagueId: 1,
 });
+
+ClubSchema.index(
+  { transfermarktId: 1 },
+  {
+    unique: true,
+    sparse: true,
+  },
+);
+
+ClubSchema.index({
+  "achievements.achievementId": 1,
+});
+
+ClubSchema.index({
+  "achievements.name": 1,
+});
+
+/* ================= EXPORT ================= */
 
 export const Club = models.Club || model("Club", ClubSchema);
 

@@ -14,6 +14,115 @@ function normalizeSearch(text) {
     .trim();
 }
 
+/* ================= ACHIEVEMENTS ================= */
+
+const PlayerAchievementDetailSchema = new Schema(
+  {
+    seasonId: {
+      type: String,
+      trim: true,
+    },
+
+    seasonName: {
+      type: String,
+      trim: true,
+    },
+
+    seasonYear: {
+      type: Number,
+      min: 1800,
+      max: 2200,
+    },
+
+    entityType: {
+      type: String,
+      enum: ["club", "nationalTeam", "competition", "other"],
+      default: "other",
+    },
+
+    clubId: {
+      type: Schema.Types.ObjectId,
+      ref: "Club",
+      default: null,
+    },
+
+    nationalTeamId: {
+      type: Schema.Types.ObjectId,
+      ref: "NationalTeam",
+      default: null,
+    },
+
+    competitionId: {
+      type: Schema.Types.ObjectId,
+      ref: "Competition",
+      default: null,
+    },
+
+    // Nombre original de la entidad, aunque no esté en nuestra DB.
+    entityName: {
+      type: String,
+      trim: true,
+    },
+
+    // ID original de Transfermarkt de club, selección o competición.
+    transfermarktEntityId: {
+      type: String,
+      trim: true,
+    },
+
+    // Conserva información adicional recibida de la fuente.
+    sourceData: {
+      type: Schema.Types.Mixed,
+      default: undefined,
+    },
+  },
+  { _id: false },
+);
+
+const PlayerAchievementSchema = new Schema(
+  {
+    achievementId: {
+      type: Schema.Types.ObjectId,
+      ref: "Achievement",
+      default: null,
+    },
+
+    // Título original recibido de Transfermarkt.
+    sourceTitle: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+
+    achievementName: {
+      type: String,
+      trim: true,
+    },
+
+    count: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+
+    details: {
+      type: [PlayerAchievementDetailSchema],
+      default: [],
+    },
+
+    sourceData: {
+      type: Schema.Types.Mixed,
+      default: undefined,
+    },
+
+    needsReview: {
+      type: Boolean,
+      default: false,
+    },
+  },
+  { _id: false },
+);
+
 /* ================= SUBSCHEMAS ================= */
 
 const CareerHistorySchema = new Schema(
@@ -215,31 +324,18 @@ const CompetitionStatsSchema = new Schema(
     },
 
     participations: Number,
-
     appearances: Number,
-
     goals: Number,
-
     assists: Number,
-
     yellowCards: Number,
-
     redCards: Number,
-
     minutesPlayed: Number,
-
     cleanSheets: Number,
-
     goalsConceded: Number,
-
     penaltyGoals: Number,
-
     penaltyMissed: Number,
-
     penaltySaves: Number,
-
     ownGoals: Number,
-
     secondYellowRedCards: Number,
 
     actionImage: String,
@@ -250,7 +346,6 @@ const CompetitionStatsSchema = new Schema(
 const MarketValueSchema = new Schema(
   {
     currentValue: Number,
-
     peakValue: Number,
 
     currency: {
@@ -273,40 +368,6 @@ const CurrentClubSchema = new Schema(
     leagueId: {
       type: Schema.Types.ObjectId,
       ref: "Competition",
-    },
-  },
-  { _id: false },
-);
-
-const TitleReferenceSchema = new Schema(
-  {
-    titleId: {
-      type: Schema.Types.ObjectId,
-      ref: "Title",
-    },
-
-    season: String,
-
-    competitionId: {
-      type: Schema.Types.ObjectId,
-      ref: "Competition",
-    },
-  },
-  { _id: false },
-);
-
-const AwardReferenceSchema = new Schema(
-  {
-    awardId: {
-      type: Schema.Types.ObjectId,
-      ref: "Award",
-    },
-
-    season: String,
-
-    type: {
-      type: String,
-      enum: ["player", "coach", "club"],
     },
   },
   { _id: false },
@@ -409,6 +470,11 @@ const PlayerSchema = new Schema(
       default: [],
     },
 
+    achievements: {
+      type: [PlayerAchievementSchema],
+      default: [],
+    },
+
     totals: {
       appearances: Number,
       goals: Number,
@@ -457,14 +523,22 @@ PlayerSchema.index({
 });
 
 PlayerSchema.index(
-  {
-    transfermarktId: 1,
-  },
+  { transfermarktId: 1 },
   {
     unique: true,
     sparse: true,
   },
 );
+
+PlayerSchema.index({
+  "achievements.achievementId": 1,
+});
+
+PlayerSchema.index({
+  "achievements.sourceTitle": 1,
+});
+
+/* ================= EXPORT ================= */
 
 export const Player = models.Player || model("Player", PlayerSchema);
 

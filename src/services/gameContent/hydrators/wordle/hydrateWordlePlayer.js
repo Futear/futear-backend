@@ -16,37 +16,39 @@ export async function hydrateWordlePlayer({
     return payload;
   }
 
-  const club = player.currentClub?.clubId;
+  /* =======================================================
+     CURRENT CLUB
+  ======================================================= */
+
+  const currentClub = resolveCurrentClub({
+    player,
+    hydrationContext,
+  });
+
+  /* =======================================================
+     STATS SEGÚN CONTEXTO
+  ======================================================= */
 
   const stats = resolveScopedStats({
     player,
     context,
-    scopeId,
+    hydrationContext,
   });
+
+  /* =======================================================
+     RESULT
+  ======================================================= */
 
   return {
     type: "player",
 
     player: {
       _id: player._id,
-
       fullName: player.fullName,
-
       profileImage: player.profileImage || null,
-
       positions: player.positions || [],
-
       nationalities: player.nationalities || [],
-
-      currentClub: club
-        ? {
-            _id: club._id,
-            name: club.name,
-            shortName: club.shortName,
-            logo: club.logoUrl,
-          }
-        : null,
-
+      currentClub,
       stats,
     },
 
@@ -54,14 +56,91 @@ export async function hydrateWordlePlayer({
   };
 }
 
-function resolveScopedStats({ player, context, scopeId }) {
+/* =========================================================
+   CURRENT CLUB
+========================================================= */
+
+function resolveCurrentClub({ player, hydrationContext }) {
+  const currentClubRef = player?.currentClub?.clubId;
+
+  if (!currentClubRef) {
+    return null;
+  }
+
+  /* =======================================================
+     POPULATED
+  ======================================================= */
+
+  if (typeof currentClubRef === "object" && currentClubRef._id) {
+    return {
+      _id: currentClubRef._id,
+      name: currentClubRef.name || null,
+      shortName: currentClubRef.shortName || null,
+      logo: currentClubRef.logoUrl || null,
+      logoUrl: currentClubRef.logoUrl || null,
+      country: currentClubRef.country || null,
+    };
+  }
+
+  /* =======================================================
+     FALLBACK MAP
+  ======================================================= */
+
+  const club = hydrationContext?.clubsMap?.get(String(currentClubRef));
+
+  if (!club) {
+    return null;
+  }
+
+  return {
+    _id: club._id,
+    name: club.name || null,
+    shortName: club.shortName || null,
+    logo: club.logoUrl || null,
+    logoUrl: club.logoUrl || null,
+    country: club.country || null,
+  };
+}
+
+/* =========================================================
+   SCOPED STATS
+========================================================= */
+
+function resolveScopedStats({ player, context, hydrationContext }) {
+  /* =======================================================
+     GLOBAL
+  ======================================================= */
+
   if (context === "global") {
     return player.totals || {};
   }
 
+  /*
+   * IMPORTANTE:
+   *
+   * scopeEntityId es el ID REAL de la entidad.
+   *
+   * Nunca usamos scopeId como fallback.
+   */
+  const scopeEntityId = hydrationContext?.scopeEntityId;
+
+  if (!scopeEntityId) {
+    return {
+      goals: 0,
+      appearances: 0,
+      assists: 0,
+    };
+  }
+
+  const entityId = String(scopeEntityId);
+
+  /* =======================================================
+     CLUB
+  ======================================================= */
+
   if (context === "club") {
     const clubStats = player.clubStats?.find(
-      (s) => s.clubId?.toString?.() === scopeId?.toString(),
+      (stat) => String(stat?.clubId || "") === entityId,
     );
 
     return (
@@ -73,33 +152,45 @@ function resolveScopedStats({ player, context, scopeId }) {
     );
   }
 
+  /* =======================================================
+     COMPETITION
+  ======================================================= */
+
   if (context === "competition") {
-    const compStats = player.competitionStats?.find(
-      (s) => s.competitionId?.toString?.() === scopeId?.toString(),
+    const competitionStats = player.competitionStats?.find(
+      (stat) => String(stat?.competitionId || "") === entityId,
     );
 
     return (
-      compStats || {
+      competitionStats || {
         goals: 0,
         appearances: 0,
         assists: 0,
       }
     );
   }
+
+  /* =======================================================
+     COUNTRY
+  ======================================================= */
 
   if (context === "country") {
-    const natStats = player.nationalStats?.find(
-      (s) => s.nationalTeamId?.toString?.() === scopeId?.toString(),
+    const nationalStats = player.nationalStats?.find(
+      (stat) => String(stat?.nationalTeamId || "") === entityId,
     );
 
     return (
-      natStats || {
+      nationalStats || {
         goals: 0,
         appearances: 0,
         assists: 0,
       }
     );
   }
+
+  /* =======================================================
+     FALLBACK
+  ======================================================= */
 
   return player.totals || {};
 }

@@ -1,11 +1,12 @@
 import mongoose from "mongoose";
+
 const { Schema, model, models } = mongoose;
 
 const GameContentSchema = new Schema(
   {
-    /* ======================
-     * RELACIÓN CON EL JUEGO
-     * ====================== */
+    /* =========================================================
+       RELACIÓN CON EL JUEGO
+    ========================================================= */
 
     gameType: {
       type: String,
@@ -14,11 +15,15 @@ const GameContentSchema = new Schema(
       index: true,
     },
 
-    /**
-     * Contexto donde se usa el contenido
-     * global = todos
-     * club / league / country = scoped
-     */
+    /* =========================================================
+       CONTEXTO DONDE SE USA EL CONTENIDO
+
+       global      = contenido global
+       club        = contenido de un club
+       competition = contenido de una competición
+       country     = contenido de una selección
+    ========================================================= */
+
     context: {
       type: String,
       enum: ["global", "club", "competition", "country"],
@@ -26,22 +31,53 @@ const GameContentSchema = new Schema(
       index: true,
     },
 
+    /*
+     * ID del documento/configuración del scope.
+     *
+     * IMPORTANTE:
+     * Este NO es necesariamente el ID de Club,
+     * Competition o NationalTeam.
+     */
     scopeId: {
       type: Schema.Types.ObjectId,
       default: null,
       index: true,
     },
 
-    /* ======================
-     * ORDEN & ROTACIÓN
-     * ====================== */
+    /*
+     * ID REAL de la entidad a la que pertenece el scope.
+     *
+     * club         -> Club._id
+     * competition  -> Competition._id
+     * country      -> NationalTeam._id
+     *
+     * Para global:
+     * -> null
+     *
+     * Este campo evita tener que resolver:
+     *
+     * scopeId -> Scope -> entityId
+     *
+     * especialmente porque actualmente no existe un
+     * modelo Scope en backend.
+     */
+    scopeEntityId: {
+      type: Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
 
-    /**
+    /* =========================================================
+       ORDEN & ROTACIÓN
+    ========================================================= */
+
+    /*
      * Orden explícito dentro del gameType.
-     * Se usa para:
+     *
+     * Se utiliza para:
      * - rotación secuencial
      * - drag & drop en admin
-     * - saber "qué sigue"
+     * - determinar qué contenido sigue
      */
     order: {
       type: Number,
@@ -49,13 +85,8 @@ const GameContentSchema = new Schema(
       index: true,
     },
 
-    /**
-     * Marca si el contenido ya fue usado
-     * por el motor de pools
-     */
-
-    /**
-     * Permite desactivar sin borrar
+    /*
+     * Permite desactivar contenido sin eliminarlo.
      */
     enabled: {
       type: Boolean,
@@ -63,22 +94,42 @@ const GameContentSchema = new Schema(
       index: true,
     },
 
-    /* ======================
-     * DATOS DEL CONTENIDO
-     * ====================== */
+    /* =========================================================
+       DATOS DEL CONTENIDO
+    ========================================================= */
 
-    /**
-     * Payload libre según el gameType:
-     * - player → { name, club, image }
-     * - shirt → { season, colors }
-     * - song → { title, artist }
-     * - video → { url, thumbnail }
+    /*
+     * Payload libre según gameType.
+     *
+     * Ejemplos:
+     *
+     * player:
+     * {
+     *   playerId,
+     *   words
+     * }
+     *
+     * career:
+     * {
+     *   playerId,
+     *   careerHistory
+     * }
+     *
+     * shirt:
+     * {
+     *   shirtId
+     * }
+     *
+     * etc.
      */
     payload: {
       type: Schema.Types.Mixed,
       required: true,
     },
 
+    /*
+     * Tags opcionales para filtrado/admin.
+     */
     tags: {
       type: [String],
       default: [],
@@ -90,16 +141,47 @@ const GameContentSchema = new Schema(
   },
 );
 
-/* ======================
- * ÍNDICES CLAVE
- * ====================== */
+/* =========================================================
+   ÍNDICES
+========================================================= */
 
-// Para scopes
+/*
+ * Índice principal para obtener contenidos
+ * de un scope ordenados.
+ */
 GameContentSchema.index({
   gameType: 1,
   context: 1,
   enabled: 1,
   scopeId: 1,
+  order: 1,
+});
+
+/*
+ * Índice para resolver rápidamente por entidad real.
+ *
+ * Ejemplo:
+ *
+ * context = club
+ * scopeEntityId = Club._id
+ */
+GameContentSchema.index({
+  gameType: 1,
+  context: 1,
+  enabled: 1,
+  scopeEntityId: 1,
+  order: 1,
+});
+
+/*
+ * Índice adicional útil cuando necesitamos distinguir
+ * completamente scope + entidad.
+ */
+GameContentSchema.index({
+  context: 1,
+  scopeId: 1,
+  scopeEntityId: 1,
+  gameType: 1,
   order: 1,
 });
 

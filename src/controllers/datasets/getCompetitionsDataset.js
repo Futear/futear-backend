@@ -5,7 +5,6 @@ export const getCompetitionsDataset = async (req, res) => {
   try {
     const competitions = await Competition.find(
       {
-        type: "league",
         probability: { $gte: 0.1 },
       },
       {

@@ -3,7 +3,7 @@
  * Nunca cambiar una vez en producción.
  * Define el día 0 de todas las rotaciones.
  */
-const CONTENT_ROTATION_START_DATE = "2026-07-21";
+const CONTENT_ROTATION_START_DATE = "2026-08-17";
 
 function daysBetween(startDate, currentDate) {
   const start = new Date(`${startDate}T00:00:00`);

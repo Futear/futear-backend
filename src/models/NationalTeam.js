@@ -13,37 +13,51 @@ const CountrySchema = new Schema(
   { _id: false },
 );
 
-const TitleReferenceSchema = new Schema(
+/* ================= ACHIEVEMENTS ================= */
+
+const EntityAchievementSchema = new Schema(
   {
-    titleId: {
+    achievementId: {
       type: Schema.Types.ObjectId,
-      ref: "Title",
+      ref: "Achievement",
+      default: null,
     },
 
-    titleName: String,
-
-    season: String,
-
-    competitionId: {
-      type: Schema.Types.ObjectId,
-      ref: "Competition",
-    },
-  },
-  { _id: false },
-);
-
-const AwardReferenceSchema = new Schema(
-  {
-    awardId: {
-      type: Schema.Types.ObjectId,
-      ref: "Award",
+    // Nombre original del título obtenido.
+    name: {
+      type: String,
+      required: true,
+      trim: true,
     },
 
-    awardName: String,
+    // Temporada o edición del torneo.
+    season: {
+      type: String,
+      trim: true,
+    },
 
-    season: String,
+    year: {
+      type: Number,
+      min: 1800,
+      max: 2200,
+    },
 
-    type: String,
+    count: {
+      type: Number,
+      min: 1,
+      default: 1,
+    },
+
+    source: {
+      type: String,
+      default: "transfermarkt",
+      trim: true,
+    },
+
+    sourceData: {
+      type: Schema.Types.Mixed,
+      default: undefined,
+    },
   },
   { _id: false },
 );
@@ -113,13 +127,9 @@ const NationalTeamSchema = new Schema(
       default: 0,
     },
 
-    titles: {
-      type: [TitleReferenceSchema],
-      default: [],
-    },
-
-    awards: {
-      type: [AwardReferenceSchema],
+    // Títulos obtenidos por esta selección.
+    achievements: {
+      type: [EntityAchievementSchema],
       default: [],
     },
 
@@ -136,16 +146,42 @@ const NationalTeamSchema = new Schema(
 
 /* ================= INDEXES ================= */
 
+NationalTeamSchema.index({ name: 1 }, { unique: true });
+
 NationalTeamSchema.index({
   country: 1,
+});
+
+NationalTeamSchema.index({
+  "country.name": 1,
 });
 
 NationalTeamSchema.index({
   confederation: 1,
 });
 
+NationalTeamSchema.index(
+  { transfermarktId: 1 },
+  {
+    unique: true,
+    sparse: true,
+  },
+);
+
+NationalTeamSchema.index(
+  { code: 1 },
+  {
+    unique: true,
+    sparse: true,
+  },
+);
+
 NationalTeamSchema.index({
-  "country.name": 1,
+  "achievements.achievementId": 1,
+});
+
+NationalTeamSchema.index({
+  "achievements.name": 1,
 });
 
 /* ================= EXPORT ================= */

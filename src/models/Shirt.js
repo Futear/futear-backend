@@ -4,11 +4,42 @@ const { Schema, model, models } = mongoose;
 
 const ShirtSchema = new Schema(
   {
-    clubId: {
-      type: Schema.Types.ObjectId,
-      ref: "Club",
+    ownerType: {
+      type: String,
+      enum: ["club", "nationalTeam"],
       required: true,
     },
+
+    ownerId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+    },
+
+    /*
+     * 🔥 Ej:
+     * [2017, 2018]
+     * [2022]
+     * [1998, 1999, 2000]
+     */
+    yearsUsed: {
+      type: [Number],
+      default: [],
+      index: true,
+    },
+
+    /*
+     * 🔥 Competiciones donde se utilizó
+     * Champions, World Cup, Euro, etc.
+     */
+    competitionsUsed: [
+      {
+        competitionId: {
+          type: Schema.Types.ObjectId,
+          ref: "Competition",
+        },
+      },
+    ],
+
     type: {
       type: String,
       enum: [
@@ -24,23 +55,63 @@ const ShirtSchema = new Schema(
       ],
       required: true,
     },
+
+    brand: String,
+
+    sponsors: {
+      type: [String],
+      default: [],
+    },
+
+    /*
+     * 🔥 Muy útil para juegos visuales
+     */
+    colors: {
+      type: [String],
+      default: [],
+    },
+
+    /*
+     * 🔥 Retro / remake
+     */
+    isRetro: {
+      type: Boolean,
+      default: false,
+    },
+
     images: {
       base: String,
-      withoutEmblem: String,
-      noSponsors: String,
-      withSponsors: [String],
+
+      withBrand: String,
+
+      withBadge: String,
+
+      full: {
+        type: [String],
+        default: [],
+      },
     },
-    sponsors: [String],
-    brand: String,
-    seasonsUsed: [String],
-    emblemType: {
+
+    badgeVariant: {
       type: String,
-      enum: ["escudo", "emblema", null], // 👈 ahora puede ser null
-      default: null, // 👈 valor por defecto: sin escudo
+      enum: ["official", "alternative", null],
+      default: null,
     },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
+/* ================= INDEXES ================= */
+
+ShirtSchema.index({
+  ownerType: 1,
+  ownerId: 1,
+});
+
+ShirtSchema.index({
+  yearsUsed: 1,
+});
+
 const Shirt = models.Shirt || model("Shirt", ShirtSchema);
+
 export default Shirt;

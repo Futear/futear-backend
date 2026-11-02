@@ -1,5 +1,6 @@
 import Player from "../../models/Player.js";
 import Club from "../../models/Club.js";
+
 import { getTTLForPeriod } from "../../utils/periodHelpers.js";
 
 export const getPlayersDataset = async (req, res) => {
@@ -12,22 +13,32 @@ export const getPlayersDataset = async (req, res) => {
       });
     }
 
+    // =======================================================
+    // PLAYERS
+    // =======================================================
+
     const players = await Player.find(
-      { "careerHistory.clubId": entityId },
+      {
+        "careerHistory.clubId": entityId,
+      },
       {
         fullName: 1,
         shortName: 1,
         positions: 1,
         profileImage: 1,
         nationalities: 1,
+
+        // 🔥 POPULARITY
+        popularity: 1,
+
         careerHistory: 1,
-        clubStats: 1, // 🔥 FIX también
+        clubStats: 1,
       },
     ).lean();
 
-    /* =========================
-       🧠 CLUB MAP (FIX CLAVE)
-    ========================= */
+    // =======================================================
+    // CLUB MAP
+    // =======================================================
 
     const allClubIds = new Set();
 
@@ -40,15 +51,21 @@ export const getPlayersDataset = async (req, res) => {
     }
 
     const clubs = await Club.find(
-      { _id: { $in: Array.from(allClubIds) } },
-      { leagueId: 1 },
+      {
+        _id: {
+          $in: Array.from(allClubIds),
+        },
+      },
+      {
+        leagueId: 1,
+      },
     ).lean();
 
     const clubMap = new Map(clubs.map((c) => [c._id.toString(), c]));
 
-    /* =========================
-       🔄 NORMALIZE
-    ========================= */
+    // =======================================================
+    // NORMALIZE
+    // =======================================================
 
     const normalizedPlayers = [];
     const clubPlayers = {};
@@ -66,28 +83,46 @@ export const getPlayersDataset = async (req, res) => {
         if (!ch.clubId) continue;
 
         const clubId = ch.clubId.toString();
+
         clubsSet.add(clubId);
 
         const club = clubMap.get(clubId);
 
-        // 🔥 FIX REAL
         if (club?.leagueId) {
           leaguesSet.add(club.leagueId.toString());
         }
       }
 
+      // =====================================================
+      // PLAYER DATASET ITEM
+      // =====================================================
+
       normalizedPlayers.push({
         _id: playerId,
+
         fullName: p.fullName,
         shortName: p.shortName,
+
         positions: p.positions,
         profileImage: p.profileImage,
         nationalities: p.nationalities,
+
+        // 🔥 POPULARITY
+        popularity: Number(p.popularity) || 0,
+
         clubs: Array.from(clubsSet),
-        leagues: Array.from(leaguesSet), // 🔥 ahora SI funciona
+        leagues: Array.from(leaguesSet),
       });
 
+      // =====================================================
+      // CLUB PLAYERS
+      // =====================================================
+
       clubPlayers[entityId].push(playerId);
+
+      // =====================================================
+      // CLUB STATS
+      // =====================================================
 
       const stats = (p.clubStats || []).filter(
         (s) => s.clubId?.toString() === entityId,
@@ -97,15 +132,22 @@ export const getPlayersDataset = async (req, res) => {
         clubStats.push({
           playerId,
           clubId: entityId,
+
           matches: s.appearances,
           goals: s.goals,
           assists: s.assists,
+
           yellowCards: s.yellowCards,
           redCards: s.redCards,
+
           actionImage: s.actionImage || null,
         });
       }
     }
+
+    // =======================================================
+    // CACHE
+    // =======================================================
 
     const ttl = getTTLForPeriod("weekly");
 
@@ -114,10 +156,16 @@ export const getPlayersDataset = async (req, res) => {
       `public, max-age=${ttl}, stale-while-revalidate=86400`,
     );
 
+    // =======================================================
+    // RESPONSE
+    // =======================================================
+
     return res.json({
-      version: 3, // 🔥 subí versión para invalidar cache
+      version: 4,
       updatedAt: Date.now(),
+
       players: normalizedPlayers,
+
       clubPlayers,
       clubStats,
     });
