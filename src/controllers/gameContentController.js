@@ -6,7 +6,10 @@ import { generateGameContent } from "../services/gameContent/generateGameContent
 
 import { hydrateGameContent } from "../services/gameContent/hydrators/index.js";
 
-import { selectContentByDay } from "../services/gameContent/selectContentByDay.js";
+import {
+  isCalendarDayKey,
+  selectContentByDay,
+} from "../services/gameContent/selectContentByDay.js";
 
 import { buildHydrationContext } from "../services/gameContent/hydration/buildHydrationContext.js";
 
@@ -63,6 +66,18 @@ export const resolveBatchGameContent = async (req, res) => {
     if (!day) {
       return res.status(400).json({
         error: "Missing day",
+      });
+    }
+
+    /*
+     * dayKey del cliente (YYYY-MM-DD):
+     *   - valida formato estricto,
+     *   - comprueba existencia real del dia calendario
+     *     (feb no-bisiesto, dias 30/31, etc.) -> HTTP 400.
+     */
+    if (!isCalendarDayKey(day)) {
+      return res.status(400).json({
+        error: "Invalid day",
       });
     }
 
