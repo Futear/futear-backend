@@ -13,6 +13,22 @@ import {
 
 import { buildHydrationContext } from "../services/gameContent/hydration/buildHydrationContext.js";
 
+import { randomUUID } from "node:crypto";
+
+import {
+  buildDailyContentIdentity,
+} from "../services/gameContent/daily/identity.js";
+
+import {
+  DEFAULT_POLL_MS,
+  DEFAULT_WAIT_TOTAL_MS,
+  resolveDailyGeneratedContent,
+} from "../services/gameContent/daily/resolveDailyGeneratedContent.js";
+
+import {
+  getDailyContentStore,
+} from "../services/gameContent/daily/dailyContentStore.js";
+
 /* =========================================================
    GENERATED CONTENT
 ========================================================= */
@@ -29,6 +45,129 @@ async function resolveGeneratedContent({
     scopeId,
     entityId,
   });
+}
+
+/* =========================================================
+   GENERATED CONTENT — GENERACION SERVIBLE (UNA VEZ POR CLAIM)
+   =========================================================
+
+   Ejecutada SOLO por el propietario de la reserva diaria.
+   Devuelve el contenido POST-hidratacion (version final
+   servible): es exactamente el objeto que se persiste en
+   GameContentDay y que se devolvera identico a todos los
+   requests del dia.
+========================================================= */
+
+async function generateServableDailyContent({
+  gameType,
+  context,
+  scopeId,
+  entityId,
+  hydrationScopeId,
+}) {
+  const generated = await resolveGeneratedContent({
+    gameType,
+    context,
+    scopeId,
+    entityId,
+  });
+
+  if (!generated) {
+    console.warn("[GameContent] Generador sin resultado", {
+      gameType,
+    });
+
+    return null;
+  }
+
+  const generatedHydrationContext = await buildHydrationContext(
+    [generated],
+    {
+      context,
+      scopeId: hydrationScopeId,
+    },
+  );
+
+  const hydrated = await hydrateGameContent({
+    gameType,
+    content: generated,
+    context,
+    scopeId: hydrationScopeId,
+    hydrationContext: generatedHydrationContext,
+  });
+
+  return hydrated || null;
+}
+
+/* =========================================================
+   TIMING DE ESPERA (env opcional, solo pruebas/ops)
+   =========================================================
+
+   WAIT_TOTAL_MS esperando snapshot definitivo. TODO menor
+   que el timeout de ~8s del content-cache-worker para que
+   el request responda honestamente (503 u omito) en vez de
+   cortarse a ciegas.
+========================================================= */
+
+function getDailyContentTiming() {
+  const envWait = Number.parseInt(
+    process.env.DAILY_CONTENT_WAIT_TOTAL_MS ?? "",
+    10,
+  );
+
+  const envPoll = Number.parseInt(
+    process.env.DAILY_CONTENT_POLL_MS ?? "",
+    10,
+  );
+
+  return {
+    waitTotalMs: Number.isFinite(envWait) && envWait > 0
+      ? envWait
+      : DEFAULT_WAIT_TOTAL_MS,
+    pollMs: Number.isFinite(envPoll) && envPoll > 0 ? envPoll : DEFAULT_POLL_MS,
+  };
+}
+
+/* =========================================================
+   CLASIFICACION DE JUEGOS GENERADOS EN RECUPERACION
+   =========================================================
+
+   Distingue (para la completitud del batch):
+
+     - pending / failed : transitorio recuperable. El
+       snapshot definitivo llegara (owner vigente o robo de
+       reserva en el proximo request) -> NO guardar como
+       batch exitoso.
+     - Sin documento    : sin generacion en curso conocida
+       (generador inexistente, generador null, abandono o
+       carrera en recuperacion). NO implica opcionalidad:
+       el gate responde error no cacheable (500). Esta
+       clasificacion es INFORMATIVA y jamas habilita un
+       HTTP 200 con juegos generated ausentes.
+========================================================= */
+
+export async function findRecoveringDailyGames({
+  store,
+  identitiesByGameType,
+  missingTypes,
+}) {
+  const recoveringGames = [];
+
+  for (const gameType of missingTypes) {
+    const identity = identitiesByGameType?.[gameType];
+
+    if (!identity) {
+      continue;
+    }
+
+    const doc = await store.getByIdentity(identity);
+
+    if (doc && (doc.status === "pending" || doc.status === "failed")) {
+      recoveringGames.push(gameType);
+    }
+  }
+
+  return recoveringGames;
 }
 
 /* =========================================================
@@ -280,20 +419,27 @@ export const resolveBatchGameContent = async (req, res) => {
 
     /* =====================================================
        GENERATED CONTENTS
-       Cada juego captura su propio error para que el fallo
-       de uno no cancele el procesamiento de los demás.
+       Persistencia diaria: UNA sola generacion logica por
+       (context, scopeId, entityId, gameType, day). El snapshot
+       definitivo vive en GameContentDay y TODOS los requests
+       (locales, otras regiones, localStorage limpio, batch
+       parcial o completo) reciben exactamente el mismo
+       documento. Cada juego captura su propio error para que
+       el fallo de uno no cancele el procesamiento de los demas.
     ===================================================== */
+
+    const dailyStore = getDailyContentStore();
+
+    const identitiesByGameType = {};
 
     await Promise.all(
       generatedGames.map(async (game) => {
         const { gameType } = game;
 
         const gameStartedAt = Date.now();
-        let generationDurationMs = null;
-        let hydrationDurationMs = null;
 
         try {
-          console.log("[GameContent] Iniciando generación", {
+          console.log("[GameContent] Iniciando generacion", {
             gameType,
             context,
             scopeId,
@@ -301,107 +447,156 @@ export const resolveBatchGameContent = async (req, res) => {
           });
 
           /* ===============================================
-             GENERATE
+             IDENTIDAD DIARIA + GENERACION COORDINADA
           =============================================== */
 
-          const generationStartedAt = Date.now();
-
-          const generated = await resolveGeneratedContent({
-            gameType,
+          const identity = buildDailyContentIdentity({
             context,
-            scopeId,
-            entityId: objectEntityId,
-          });
-
-          generationDurationMs = Date.now() - generationStartedAt;
-
-          console.log("[GameContent] Tiempo de generación", {
             gameType,
-            durationMs: generationDurationMs,
+            scopeId: context === "global" ? null : objectScopeId,
+            entityId: context === "global" ? null : objectEntityId,
+            day,
           });
 
-          if (!generated) {
-            console.warn("[GameContent] Generador sin resultado", {
+          if (!identity) {
+            console.warn("[GameContent] Identidad diaria invalida", {
               gameType,
-              totalDurationMs: Date.now() - gameStartedAt,
-            });
-
-            return;
-          }
-
-          console.log("[GameContent] Generación completada", {
-            gameType,
-            payloadKeys: Object.keys(generated.payload || {}),
-            rows: generated.payload?.rows?.length,
-            cols: generated.payload?.cols?.length,
-            cells: Object.keys(generated.payload?.validPlayers || {}).length,
-            durationMs: generationDurationMs,
-          });
-
-          /* ===============================================
-             BUILD HYDRATION CONTEXT
-          =============================================== */
-
-          const hydrationStartedAt = Date.now();
-
-          const generatedHydrationContext = await buildHydrationContext(
-            [generated],
-            {
               context,
-              scopeId: objectScopeId,
-            },
-          );
+              scopeId,
+              day,
+            });
 
-          /* ===============================================
-             HYDRATE
-          =============================================== */
+            return;
+          }
 
-          const hydrated = await hydrateGameContent({
-            gameType,
-            content: generated,
-            context,
-            scopeId: objectScopeId,
-            hydrationContext: generatedHydrationContext,
+          identitiesByGameType[gameType] = identity;
+
+          const content = await resolveDailyGeneratedContent({
+            store: dailyStore,
+            identity,
+            owner: `${process.pid ?? 0}:${randomUUID()}`,
+            generate: () =>
+              generateServableDailyContent({
+                gameType,
+                context,
+                scopeId,
+                entityId: objectEntityId,
+                hydrationScopeId: objectScopeId,
+              }),
+            ...getDailyContentTiming(),
           });
 
-          hydrationDurationMs = Date.now() - hydrationStartedAt;
-
-          console.log("[GameContent] Tiempo de hidratación", {
-            gameType,
-            durationMs: hydrationDurationMs,
-          });
-
-          if (!hydrated) {
-            console.warn("[GameContent] Hidratación sin resultado", {
+          if (!content) {
+            /* Juego OMITIDO en esta respuesta (nunca contenido
+               propio aleatorio). El generador sigue dentro de
+               su reserva y publica el snapshot; los proximos
+               requests lo serviran desde GameContentDay. */
+            console.warn("[GameContent] Juego sin snapshot definitivo", {
               gameType,
-              generationDurationMs,
-              hydrationDurationMs,
               totalDurationMs: Date.now() - gameStartedAt,
             });
 
             return;
           }
 
-          results[gameType] = hydrated;
+          results[gameType] = content;
 
           console.log("[GameContent] Juego listo para responder", {
             gameType,
-            generationDurationMs,
-            hydrationDurationMs,
             totalDurationMs: Date.now() - gameStartedAt,
           });
         } catch (error) {
-          console.error("[GameContent] Falló un juego generado", {
+          console.error("[GameContent] Fallo un juego generado", {
             gameType,
             message: error?.message,
             stack: error?.stack,
-            generationDurationMs,
-            hydrationDurationMs,
             totalDurationMs: Date.now() - gameStartedAt,
           });
         }
       }),
     );
+
+    /* =====================================================
+       COMPLETITUD DEL BATCH GENERADO (NINGUN EXITO PARCIAL)
+       =====================================================
+
+       El Worker de Cloudflare cachea respuestas origin.ok
+       (HTTP 200). Un 200 con un juego generated OMITIDO
+       quedaria cacheado como LA version definitiva del dia
+       (localStorage incluido).
+
+       REGLA DEFINITIVA: HTTP 200 solo con un snapshot
+       definitivo para CADA juego generated solicitado. Si
+       falta uno, se responde error NO cacheable:
+
+         - pending / failed (documento en GameContentDay):
+           503 transitorio. La generacion esta en curso o es
+           reintente del proximo request (failed se borra y
+           se vuelve a generar).
+
+         - Sin documento (generador inexistente, generador
+           null, abandono, carrera en recuperacion): 500. NO
+           se deduce opcionalidad de la ausencia del
+           documento: sin config explicita que declare
+           opcional un generated, es OBLIGATORIO.
+
+       findRecoveringDailyGames SOLO clasifica/informa la
+       causa: NUNCA habilita un HTTP 200 incompleto.
+
+       Ambos errores van con Cache-Control: no-store y sin
+       ETag: origin.ok = false -> el Worker no los cachea,
+       el frontend no guarda contenido y reintenta.
+    ===================================================== */
+
+    const missingGeneratedTypes = generatedGames
+      .map((game) => game.gameType)
+      .filter((gameType) => !(gameType in results));
+
+    if (missingGeneratedTypes.length) {
+      /* Clasificacion INFORMATIVA de la causa (no habilita
+         exito parcial). */
+      const recoveringGames = await findRecoveringDailyGames({
+        store: dailyStore,
+        identitiesByGameType,
+        missingTypes: missingGeneratedTypes,
+      });
+
+      const unresolvedGames = missingGeneratedTypes.filter(
+        (gameType) => !recoveringGames.includes(gameType),
+      );
+
+      const generationInProgress = recoveringGames.length > 0;
+
+      console.warn(
+        "[GameContent] Batch generado incompleto -> error no cacheable",
+        {
+          context,
+          day,
+          missingGames: missingGeneratedTypes,
+          generationInProgress,
+        },
+      );
+
+      res.set({
+        "Cache-Control": "no-store",
+      });
+
+      /* 503: snapshot en camino (pending/failed reintentable).
+         500: sin generacion en curso conocida para esta
+         clave; el proximo request reintenta. */
+      return res
+        .status(generationInProgress ? 503 : 500)
+        .json({
+          error: generationInProgress
+            ? "Daily generated content is temporarily unavailable (generation in progress): retry shortly"
+            : "Daily generated content could not be produced for all requested games",
+          context,
+          day,
+          ...(generationInProgress
+            ? { pendingGames: recoveringGames }
+            : { missingGames: missingGeneratedTypes }),
+        });
+    }
 
     /* =====================================================
        VERSION
