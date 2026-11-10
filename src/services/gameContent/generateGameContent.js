@@ -51,5 +51,11 @@ export async function generateGameContent({
     return null;
   }
 
-  return generate({ context, scopeId });
+  /* entityId REAL de MongoDB (p.ej. el club del scope) se
+     transmite a TODOS los generadores: bingo en contexto club
+     lo necesita (generators/bingo.js: resolveScopeClubId) y el
+     resto solo lo ignora: sus firmas destruyen exclusivamente
+     { context, scopeId }, y el scopeId sigue siendo el ID de
+     config del scope (NO sustituido por entityId). */
+  return generate({ context, scopeId, entityId });
 }
