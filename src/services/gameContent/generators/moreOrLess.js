@@ -4,6 +4,8 @@ import Player from "../../../models/Player.js";
 
 import { hasActionImage, toNumberOrZero } from "./helpers.js";
 
+import { elapsedMs, now } from "../diagnostics/timing.js";
+
 const STAT_FIELDS = {
   goals: "goals",
   matches: "appearances",
@@ -66,6 +68,10 @@ export async function generateMoreOrLessContent({
   const normalizedStatKey = String(statKey || "").toLowerCase();
   const statField = STAT_FIELDS[normalizedStatKey];
   const generatedAt = Date.now();
+
+  /* Instrumentacion ligera (una linea por corrida): consulta
+     Mongo vs procesamiento posterior. No altera resultados. */
+  const totalStartedAt = now();
 
   const createEmptyContent = () => ({
     type: "generated",
@@ -170,6 +176,8 @@ export async function generateMoreOrLessContent({
 
   let players;
 
+  const queryStartedAt = now();
+
   try {
     players = await Player.aggregate([
       {
@@ -208,6 +216,10 @@ export async function generateMoreOrLessContent({
 
     throw error;
   }
+
+  const queryMs = elapsedMs(queryStartedAt);
+
+  const processStartedAt = now();
 
   const normalizedPlayers = [];
 
@@ -318,6 +330,19 @@ export async function generateMoreOrLessContent({
   //     stats: player.stats,
   //   })),
   // });
+
+  console.log("[MoreOrLess] Generacion completada", {
+    gameType,
+    context,
+    queryMs,
+    processMs: elapsedMs(processStartedAt),
+    totalDurationMs: elapsedMs(totalStartedAt),
+    candidatesFromMongo: players.length,
+    normalizedPlayers: normalizedPlayers.length,
+    skippedMissingSource,
+    skippedMissingImage,
+    skippedInvalidStat,
+  });
 
   return {
     type: "generated",

@@ -29,6 +29,12 @@ import {
   getDailyContentStore,
 } from "../services/gameContent/daily/dailyContentStore.js";
 
+import {
+  createShortRequestId,
+  elapsedMs,
+  now,
+} from "../services/gameContent/diagnostics/timing.js";
+
 /* =========================================================
    GENERATED CONTENT
 ========================================================= */
@@ -58,19 +64,30 @@ async function resolveGeneratedContent({
    requests del dia.
 ========================================================= */
 
+/* Genera y hidrata UN juego. `metrics` (opcional) recolecta
+   las duraciones internas SIN alterar el resultado: el valor
+   devuelto es exactamente el mismo que antes de la
+   instrumentacion. */
 async function generateServableDailyContent({
   gameType,
   context,
   scopeId,
   entityId,
   hydrationScopeId,
+  metrics = null,
 }) {
+  const generatorStartedAt = now();
+
   const generated = await resolveGeneratedContent({
     gameType,
     context,
     scopeId,
     entityId,
   });
+
+  if (metrics) {
+    metrics.generatorMs = elapsedMs(generatorStartedAt);
+  }
 
   if (!generated) {
     console.warn("[GameContent] Generador sin resultado", {
@@ -80,6 +97,8 @@ async function generateServableDailyContent({
     return null;
   }
 
+  const hydrationContextStartedAt = now();
+
   const generatedHydrationContext = await buildHydrationContext(
     [generated],
     {
@@ -88,6 +107,12 @@ async function generateServableDailyContent({
     },
   );
 
+  if (metrics) {
+    metrics.hydrationContextMs = elapsedMs(hydrationContextStartedAt);
+  }
+
+  const hydrateStartedAt = now();
+
   const hydrated = await hydrateGameContent({
     gameType,
     content: generated,
@@ -95,6 +120,10 @@ async function generateServableDailyContent({
     scopeId: hydrationScopeId,
     hydrationContext: generatedHydrationContext,
   });
+
+  if (metrics) {
+    metrics.hydrateMs = elapsedMs(hydrateStartedAt);
+  }
 
   return hydrated || null;
 }
@@ -176,6 +205,11 @@ export async function findRecoveringDailyGames({
 
 export const resolveBatchGameContent = async (req, res) => {
   const requestStartedAt = Date.now();
+
+  /* Identificador de diagnostico de ESTA solicitud batch:
+     correlaciona todos sus logs (incluido el par observado
+     504 -> 200, que son DOS solicitudes con DOS ids). */
+  const requestId = createShortRequestId();
 
   try {
     const { scopeId, entityId, context, games, day } = req.query;
@@ -325,6 +359,14 @@ export const resolveBatchGameContent = async (req, res) => {
 
     const results = {};
 
+    console.log("[GameContent] Batch iniciado", {
+      requestId,
+      context,
+      day,
+      manualGames: manualGames.length,
+      generatedGames: generatedGames.length,
+    });
+
     /* =====================================================
        MANUAL CONTENTS
        1 QUERY
@@ -413,6 +455,7 @@ export const resolveBatchGameContent = async (req, res) => {
     }
 
     console.log("[GameContent] Contenidos manuales procesados", {
+      requestId,
       count: manualGames.length,
       durationMs: Date.now() - manualStartedAt,
     });
@@ -432,6 +475,16 @@ export const resolveBatchGameContent = async (req, res) => {
 
     const identitiesByGameType = {};
 
+    /* Fase generated completa (resolucion diaria de TODOS los
+       juegos en paralelo, igual que antes). */
+    const generatedPhaseStartedAt = now();
+
+    /* Contadores de origen por request: distingue el snapshot
+       RECUPERADO de GameContentDay del GENERADO en esta
+       corrida (el generador solo se invoca si este proceso
+       gana o roba la reserva). */
+    const generatedSourceCounts = { generated: 0, persisted: 0 };
+
     await Promise.all(
       generatedGames.map(async (game) => {
         const { gameType } = game;
@@ -440,6 +493,7 @@ export const resolveBatchGameContent = async (req, res) => {
 
         try {
           console.log("[GameContent] Iniciando generacion", {
+            requestId,
             gameType,
             context,
             scopeId,
@@ -460,6 +514,7 @@ export const resolveBatchGameContent = async (req, res) => {
 
           if (!identity) {
             console.warn("[GameContent] Identidad diaria invalida", {
+              requestId,
               gameType,
               context,
               scopeId,
@@ -471,18 +526,41 @@ export const resolveBatchGameContent = async (req, res) => {
 
           identitiesByGameType[gameType] = identity;
 
+          /* Detecta si el snapshot salio de la generacion de
+             ESTE proceso o de GameContentDay. */
+          const freshGeneration = { invoked: false };
+
           const content = await resolveDailyGeneratedContent({
             store: dailyStore,
             identity,
             owner: `${process.pid ?? 0}:${randomUUID()}`,
-            generate: () =>
-              generateServableDailyContent({
-                gameType,
-                context,
-                scopeId,
-                entityId: objectEntityId,
-                hydrationScopeId: objectScopeId,
-              }),
+            /* El callback `generate` SOLO se ejecuta si este
+               proceso termina generando (reserva ganada,
+               robada o recuperada). Se instrumenta SIN cambiar
+               el contrato: mismos argumentos, mismo resultado. */
+            generate: async () => {
+              freshGeneration.invoked = true;
+
+              const generateStartedAt = now();
+              const gameMetrics = {};
+
+              try {
+                return await generateServableDailyContent({
+                  gameType,
+                  context,
+                  scopeId,
+                  entityId: objectEntityId,
+                  hydrationScopeId: objectScopeId,
+                  metrics: gameMetrics,
+                });
+              } finally {
+                freshGeneration.generateMs = elapsedMs(generateStartedAt);
+                freshGeneration.generatorMs = gameMetrics.generatorMs ?? null;
+                freshGeneration.hydrationContextMs =
+                  gameMetrics.hydrationContextMs ?? null;
+                freshGeneration.hydrateMs = gameMetrics.hydrateMs ?? null;
+              }
+            },
             ...getDailyContentTiming(),
           });
 
@@ -492,7 +570,11 @@ export const resolveBatchGameContent = async (req, res) => {
                su reserva y publica el snapshot; los proximos
                requests lo serviran desde GameContentDay. */
             console.warn("[GameContent] Juego sin snapshot definitivo", {
+              requestId,
               gameType,
+              snapshotSource: freshGeneration.invoked
+                ? "generated"
+                : "persisted",
               totalDurationMs: Date.now() - gameStartedAt,
             });
 
@@ -501,12 +583,37 @@ export const resolveBatchGameContent = async (req, res) => {
 
           results[gameType] = content;
 
+          const snapshotSource = freshGeneration.invoked
+            ? "generated"
+            : "persisted";
+
+          generatedSourceCounts[snapshotSource] += 1;
+
           console.log("[GameContent] Juego listo para responder", {
+            requestId,
             gameType,
+            snapshotSource,
             totalDurationMs: Date.now() - gameStartedAt,
+            /* Presencia del generador/hidratacion SOLO en la
+               corrida fresca (persistido: null). No confundir
+               la lectura del snapshot persistido con el tiempo
+               real del generador. */
+            generateMs: freshGeneration.invoked
+              ? freshGeneration.generateMs
+              : null,
+            generatorMs: freshGeneration.invoked
+              ? freshGeneration.generatorMs
+              : null,
+            hydrationContextMs: freshGeneration.invoked
+              ? freshGeneration.hydrationContextMs
+              : null,
+            hydrateMs: freshGeneration.invoked
+              ? freshGeneration.hydrateMs
+              : null,
           });
         } catch (error) {
           console.error("[GameContent] Fallo un juego generado", {
+            requestId,
             gameType,
             message: error?.message,
             stack: error?.stack,
@@ -515,6 +622,13 @@ export const resolveBatchGameContent = async (req, res) => {
         }
       }),
     );
+
+    console.log("[GameContent] Fase generated resuelta", {
+      requestId,
+      generatedRequested: generatedGames.length,
+      sources: generatedSourceCounts,
+      phaseDurationMs: elapsedMs(generatedPhaseStartedAt),
+    });
 
     /* =====================================================
        COMPLETITUD DEL BATCH GENERADO (NINGUN EXITO PARCIAL)
@@ -570,6 +684,7 @@ export const resolveBatchGameContent = async (req, res) => {
       console.warn(
         "[GameContent] Batch generado incompleto -> error no cacheable",
         {
+          requestId,
           context,
           day,
           missingGames: missingGeneratedTypes,
@@ -613,10 +728,14 @@ export const resolveBatchGameContent = async (req, res) => {
     ===================================================== */
 
     console.log("[GameContent] Batch listo", {
+      requestId,
       context,
       day,
       requestedGames: parsedGames.length,
       returnedGames: Object.keys(results).length,
+      manualGames: manualGames.length,
+      generatedGames: generatedGames.length,
+      generatedSources: generatedSourceCounts,
       gameTypes: Object.keys(results),
       totalDurationMs: Date.now() - requestStartedAt,
     });
@@ -627,6 +746,7 @@ export const resolveBatchGameContent = async (req, res) => {
     });
   } catch (error) {
     console.error("[resolveBatchGameContent ERROR]", {
+      requestId,
       message: error?.message,
       stack: error?.stack,
       totalDurationMs: Date.now() - requestStartedAt,

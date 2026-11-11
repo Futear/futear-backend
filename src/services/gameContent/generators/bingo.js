@@ -3,6 +3,8 @@ import Club from "../../../models/Club.js";
 import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
 
+import { elapsedMs } from "../diagnostics/timing.js";
+
 const GRID_SIZE = 3;
 const TOTAL_CELLS = GRID_SIZE * GRID_SIZE;
 const PLAYER_POOL_SIZE = 50;
@@ -1545,19 +1547,30 @@ function selectObjectives(objectivePool) {
  * ======================================================= */
 
 async function loadSnapshot() {
-  const now = Date.now();
+  /* Duracion de la carga del snapshot (Mongo vs memoria). */
+  const loadStartedAt = performance.now();
 
-  if (cachedSnapshot && now < cachedSnapshotExpiresAt) {
+  const currentTime = Date.now();
+
+  if (cachedSnapshot && currentTime < cachedSnapshotExpiresAt) {
     return {
       snapshot: cachedSnapshot,
       cacheHit: true,
+      loadDurationMs: elapsedMs(loadStartedAt),
     };
   }
 
   if (snapshotPromise) {
+    /* Snapshot en carga por otro juego: la espera SI cuenta
+       como tiempo de carga para este consumidor. */
+    const promiseStartedAt = performance.now();
+
+    const snapshot = await snapshotPromise;
+
     return {
-      snapshot: await snapshotPromise,
+      snapshot,
       cacheHit: true,
+      loadDurationMs: elapsedMs(promiseStartedAt),
     };
   }
 
@@ -1712,6 +1725,10 @@ async function loadSnapshot() {
       ).length,
 
       maxPlayerPool: PLAYER_POOL_SIZE,
+
+      /* Duracion de las 4 consultas de carga (solo en la carga
+         fresca; los cache hits de memoria reportan 0). */
+      loadDurationMs: elapsedMs(loadStartedAt),
     });
 
     return snapshot;
@@ -1726,6 +1743,7 @@ async function loadSnapshot() {
     return {
       snapshot: cachedSnapshot,
       cacheHit: false,
+      loadDurationMs: elapsedMs(loadStartedAt),
     };
   } finally {
     if (snapshotPromise === pending) {
@@ -1959,7 +1977,7 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
     });
   }
 
-  const { snapshot, cacheHit } = await loadSnapshot();
+  const { snapshot, cacheHit, loadDurationMs } = await loadSnapshot();
 
   let generationSnapshot = snapshot;
   let scopeClubId = null;
@@ -1989,13 +2007,19 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
 
   /* ---------------- OBJETIVOS ---------------- */
 
+  const objectivePoolStartedAt = performance.now();
+
   const objectivePool = buildObjectivePool(generationSnapshot, {
     scopeClubId,
     scopeClubName,
   });
 
+  const objectivePoolMs = elapsedMs(objectivePoolStartedAt);
+
   console.info("[Bingo] Disponibilidad de objetivos", {
     cacheHit,
+    snapshotLoadMs: loadDurationMs,
+    objectivePoolMs,
     context,
     scopeId,
     scopeClubId,
@@ -2035,6 +2059,10 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
 
   /* ---------------- SELECCIÓN DE GRILLA ---------------- */
 
+  /* Duracion de seleccion + solucion + pool + validaciones:
+     la fase de CPU que NO es carga de datos. */
+  const selectionStartedAt = performance.now();
+
   const objectives = selectObjectives(objectivePool);
 
   if (!objectives) {
@@ -2070,6 +2098,9 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
         })),
 
       playersEvaluated: generationSnapshot.players.length,
+      snapshotLoadMs: loadDurationMs,
+      objectivePoolMs,
+      selectionMs: elapsedMs(selectionStartedAt),
     });
 
     throw new Error(
@@ -2252,6 +2283,9 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
     maxPlayerPool: PLAYER_POOL_SIZE,
     minAchievementImportanceExclusive: MIN_ACHIEVEMENT_IMPORTANCE,
     durationMs: Date.now() - startedAt,
+    snapshotLoadMs: loadDurationMs,
+    objectivePoolMs,
+    selectionMs: elapsedMs(selectionStartedAt),
   });
 
   /* ---------------- RESPUESTA ---------------- */
