@@ -128,7 +128,53 @@ function mapCoach(coach) {
   };
 }
 
-async function appendCoachEntry(entries) {
+/* =========================================================
+   INSTRUMENTACION LIGERA
+   Una linea por corrida del generador (nunca por jugador ni
+   por consulta): duracion total, ligas evaluadas y tiempo por
+   fase. Sin datos de contenido ni de usuarios.
+   ========================================================= */
+
+function createRunTimings() {
+  return {
+    leaguesEvaluated: 0,
+    leaguesWithCandidates: 0,
+    clubsSelected: 0,
+    clubsSelectionMs: 0,
+    playersMs: 0,
+    coachesMs: 0,
+  };
+}
+
+function logTeamRun(gameType, timings, totalDurationMs, outcome = "generated") {
+  console.log("[TeamGenerator]", {
+    gameType,
+    outcome,
+    leaguesEvaluated: timings.leaguesEvaluated,
+    leaguesWithCandidates: timings.leaguesWithCandidates,
+    clubsSelected: timings.clubsSelected,
+    clubsSelectionMs: timings.clubsSelectionMs,
+    playersMs: timings.playersMs,
+    coachesMs: timings.coachesMs,
+    totalDurationMs,
+  });
+}
+
+/* Proyeccion IDENTICA a la que ya usaba el aggregate de clubes
+   (el Club.find previo no proyectaba, pero su resultado solo se
+   usaba para construir los ids del aggregate). */
+const CLUB_AGGREGATE_PROJECTION = {
+  _id: 1,
+  name: 1,
+  shortName: 1,
+  slug: 1,
+  logoUrl: 1,
+  country: 1,
+  probability: 1,
+  leagueId: 1,
+};
+
+async function appendCoachEntry(entries, timings) {
   if (!entries.length) return;
 
   const clubEntries = entries.filter((entry) => entry.type === "club");
@@ -142,26 +188,131 @@ async function appendCoachEntry(entries) {
     }),
   );
 
-  for (const clubEntry of orderedEntries) {
-    const coaches = await Coach.find({
-      "currentTeam.teamId": clubEntry.club._id,
-      "currentTeam.teamType": "club",
-    })
-      .select("_id fullName shortName profileImage currentTeam")
-      .lean();
+  const coachesStartedAt = Date.now();
 
-    if (!coaches.length) continue;
+  /* UNA sola consulta agrupada para TODOS los clubes candidatos:
+     la relacion real coach<->club es el campo dinámico del
+     documento currentTeam.teamId + currentTeam.teamType: "club"
+     (el mismo filtro exacto de la version secuencial). Se agrupa
+     en memoria por teamId y se recorre el MISMO orden ponderado:
+     el primer club con entrenadores recibe la entrada, como en
+     el bucle secuencial original. */
+  const coaches = await Coach.find({
+    "currentTeam.teamId": {
+      $in: orderedEntries.map((entry) => entry.club._id),
+    },
+    "currentTeam.teamType": "club",
+  })
+    .select("_id fullName shortName profileImage currentTeam")
+    .lean();
+
+  if (timings) {
+    timings.coachesMs += Date.now() - coachesStartedAt;
+  }
+
+  const coachesByTeamId = new Map();
+
+  for (const coach of coaches) {
+    const teamId = coach?.currentTeam?.teamId;
+
+    if (teamId == null) continue;
+
+    const teamKey = String(teamId);
+
+    if (!coachesByTeamId.has(teamKey)) {
+      coachesByTeamId.set(teamKey, []);
+    }
+
+    coachesByTeamId.get(teamKey).push(coach);
+  }
+
+  for (const clubEntry of orderedEntries) {
+    const clubCoaches = coachesByTeamId.get(String(clubEntry.club._id));
+
+    if (!clubCoaches || !clubCoaches.length) continue;
 
     entries.push({
       type: "coach",
       club: clubEntry.club,
       probability: clubEntry.probability,
       competitionProbability: clubEntry.competitionProbability,
-      answers: coaches.map(mapCoach),
+      answers: clubCoaches.map(mapCoach),
     });
 
     return;
   }
+}
+
+/* =========================================================
+   JUGADORES DE LOS CLUBES SELECCIONADOS
+   Antes: una Player.find POR club (hasta 11 consultas), cada
+   una con sort popularity: -1 y SIN limite (trae todos).
+   Ahora: UNA consulta con $in + el mismo sort global. Agrupar
+   en orden de llegada preserva, para cada club, el mismo orden
+   por popularidad y la misma composicion de respuestas (la
+   ordenacion global es estable y cada jugador pertenece a UN
+   solo currentClub.clubId). No altera probabilidades ni
+   seleccion: la composicion por club es identica.
+   ========================================================= */
+
+async function buildClubEntries({ randomizedClubs, timings }) {
+  const playersStartedAt = Date.now();
+
+  const players = await Player.find({
+    "currentClub.clubId": {
+      $in: randomizedClubs.map(({ club }) => club._id),
+    },
+  })
+    .select(
+      "_id fullName shortName profileImage currentClub positions popularity",
+    )
+    .sort({ popularity: -1 })
+    .lean();
+
+  if (timings) {
+    timings.playersMs += Date.now() - playersStartedAt;
+  }
+
+  const playersByClubId = new Map();
+
+  for (const player of players) {
+    const clubId = player?.currentClub?.clubId;
+
+    if (clubId == null) continue;
+
+    const clubKey = String(clubId);
+
+    if (!playersByClubId.has(clubKey)) {
+      playersByClubId.set(clubKey, []);
+    }
+
+    playersByClubId.get(clubKey).push(player);
+  }
+
+  const entries = [];
+
+  for (const { club, league } of randomizedClubs) {
+    const clubPlayers = playersByClubId.get(String(club._id));
+
+    if (!clubPlayers || !clubPlayers.length) continue;
+
+    entries.push({
+      type: "club",
+      club: {
+        _id: club._id,
+        name: club.name,
+        shortName: club.shortName,
+        slug: club.slug,
+        logoUrl: club.logoUrl,
+        country: club.country,
+      },
+      probability: club.probability,
+      competitionProbability: league.probability,
+      answers: clubPlayers.map(mapClubPlayer),
+    });
+  }
+
+  return entries;
 }
 
 // =========================================================
@@ -175,6 +326,9 @@ async function generateTeamClubContent({
   gameType,
   confederation = null,
 }) {
+  const startedAt = Date.now();
+  const timings = createRunTimings();
+
   const leagueMatch = {
     type: "league",
     scope: "club",
@@ -189,6 +343,8 @@ async function generateTeamClubContent({
   const leagues = await Competition.find(leagueMatch).lean();
 
   if (!leagues.length) {
+    logTeamRun(gameType, timings, Date.now() - startedAt, "no-leagues");
+
     return createEmptyContent({
       context,
       scopeId,
@@ -199,23 +355,25 @@ async function generateTeamClubContent({
 
   const orderedLeagues = weightedShuffle(leagues, getLeagueSelectionWeight);
 
+  timings.leaguesEvaluated = orderedLeagues.length;
+
   const candidatesByLeague = [];
 
   for (const league of orderedLeagues) {
-    const clubs = await Club.find({
-      leagueId: league._id,
-      // Antes: > 0.5
-      probability: { $gt: 0.3 },
-    }).lean();
+    const clubsSelectionStartedAt = Date.now();
 
-    if (!clubs.length) continue;
-
+    /* UNA sola consulta por liga. Antes eran dos con el MISMO
+       conjunto resultante: Club.find(leagueId + probabilidad)
+       para obtener los candidatos y Club.aggregate re-macheando
+       los MISMOS ids con la MISMA probabilidad ($in construido
+       con el resultado del find) para exigir jugadores. El
+       $match por leagueId + probabilidad es equivalente al $in
+       previo: selecciona exactamente los mismos clubes, y el
+       $lookup de playersCheck se conserva identico. */
     const clubsWithPlayers = await Club.aggregate([
       {
         $match: {
-          _id: {
-            $in: clubs.map((club) => club._id),
-          },
+          leagueId: league._id,
           probability: { $gt: 0.3 },
         },
       },
@@ -243,18 +401,11 @@ async function generateTeamClubContent({
         },
       },
       {
-        $project: {
-          _id: 1,
-          name: 1,
-          shortName: 1,
-          slug: 1,
-          logoUrl: 1,
-          country: 1,
-          probability: 1,
-          leagueId: 1,
-        },
+        $project: CLUB_AGGREGATE_PROJECTION,
       },
     ]);
+
+    timings.clubsSelectionMs += Date.now() - clubsSelectionStartedAt;
 
     if (!clubsWithPlayers.length) continue;
 
@@ -264,7 +415,11 @@ async function generateTeamClubContent({
     });
   }
 
+  timings.leaguesWithCandidates = candidatesByLeague.length;
+
   if (!candidatesByLeague.length) {
+    logTeamRun(gameType, timings, Date.now() - startedAt, "no-clubs");
+
     return createEmptyContent({
       context,
       scopeId,
@@ -275,37 +430,13 @@ async function generateTeamClubContent({
 
   const randomizedClubs = selectClubsByLeague(candidatesByLeague, 11);
 
-  const entries = [];
+  timings.clubsSelected = randomizedClubs.length;
 
-  for (const { club, league } of randomizedClubs) {
-    const players = await Player.find({
-      "currentClub.clubId": club._id,
-    })
-      .select(
-        "_id fullName shortName profileImage currentClub positions popularity",
-      )
-      .sort({ popularity: -1 })
-      .lean();
+  const entries = await buildClubEntries({ randomizedClubs, timings });
 
-    if (!players.length) continue;
+  await appendCoachEntry(entries, timings);
 
-    entries.push({
-      type: "club",
-      club: {
-        _id: club._id,
-        name: club.name,
-        shortName: club.shortName,
-        slug: club.slug,
-        logoUrl: club.logoUrl,
-        country: club.country,
-      },
-      probability: club.probability,
-      competitionProbability: league.probability,
-      answers: players.map(mapClubPlayer),
-    });
-  }
-
-  await appendCoachEntry(entries);
+  logTeamRun(gameType, timings, Date.now() - startedAt);
 
   return {
     type: "generated",
@@ -360,6 +491,9 @@ export async function generateTeamUefaContent({ context, scopeId }) {
 // =========================================================
 
 export async function generateTeamConmebolContent({ context, scopeId }) {
+  const startedAt = Date.now();
+  const timings = createRunTimings();
+
   const leagues = await Competition.find({
     type: "league",
     scope: "club",
@@ -368,6 +502,8 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
   }).lean();
 
   if (!leagues.length) {
+    logTeamRun("team-conmebol", timings, Date.now() - startedAt, "no-leagues");
+
     return createEmptyContent({
       context,
       scopeId,
@@ -377,6 +513,8 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
   }
 
   const orderedLeagues = weightedShuffle(leagues, getLeagueSelectionWeight);
+
+  timings.leaguesEvaluated = orderedLeagues.length;
 
   const candidatesByLeague = [];
 
@@ -393,19 +531,16 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
       (Number(originalMinProbability) || 0) - 0.15,
     );
 
-    const clubs = await Club.find({
-      leagueId: league._id,
-      probability: { $gte: minProbability },
-    }).lean();
+    const clubsSelectionStartedAt = Date.now();
 
-    if (!clubs.length) continue;
-
+    /* UNA sola consulta por liga, con el MISMO rango $gte de
+       probabilidad que usaban el Club.find y el Club.aggregate
+       previos (ambos con la misma condicion). Equivalencia
+       identica al caso elite/uefa. */
     const clubsWithPlayers = await Club.aggregate([
       {
         $match: {
-          _id: {
-            $in: clubs.map((club) => club._id),
-          },
+          leagueId: league._id,
           probability: { $gte: minProbability },
         },
       },
@@ -433,18 +568,11 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
         },
       },
       {
-        $project: {
-          _id: 1,
-          name: 1,
-          shortName: 1,
-          slug: 1,
-          logoUrl: 1,
-          country: 1,
-          probability: 1,
-          leagueId: 1,
-        },
+        $project: CLUB_AGGREGATE_PROJECTION,
       },
     ]);
+
+    timings.clubsSelectionMs += Date.now() - clubsSelectionStartedAt;
 
     if (!clubsWithPlayers.length) continue;
 
@@ -454,7 +582,11 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
     });
   }
 
+  timings.leaguesWithCandidates = candidatesByLeague.length;
+
   if (!candidatesByLeague.length) {
+    logTeamRun("team-conmebol", timings, Date.now() - startedAt, "no-clubs");
+
     return createEmptyContent({
       context,
       scopeId,
@@ -465,37 +597,18 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
 
   const randomizedClubs = selectClubsByLeague(candidatesByLeague, 11);
 
-  const entries = [];
+  timings.clubsSelected = randomizedClubs.length;
 
-  for (const { club, league } of randomizedClubs) {
-    const players = await Player.find({
-      "currentClub.clubId": club._id,
-    })
-      .select(
-        "_id fullName shortName profileImage currentClub positions popularity",
-      )
-      .sort({ popularity: -1 })
-      .lean();
-
-    if (!players.length) continue;
-
-    entries.push({
-      type: "club",
-      club: {
-        _id: club._id,
-        name: club.name,
-        shortName: club.shortName,
-        slug: club.slug,
-        logoUrl: club.logoUrl,
-        country: club.country,
-      },
-      probability: club.probability,
-      competitionProbability: league.probability,
-      answers: players.map(mapClubPlayer),
-    });
-  }
+  const entries = await buildClubEntries({ randomizedClubs, timings });
 
   if (!entries.length) {
+    logTeamRun(
+      "team-conmebol",
+      timings,
+      Date.now() - startedAt,
+      "no-valid-entries",
+    );
+
     return createEmptyContent({
       context,
       scopeId,
@@ -504,7 +617,9 @@ export async function generateTeamConmebolContent({ context, scopeId }) {
     });
   }
 
-  await appendCoachEntry(entries);
+  await appendCoachEntry(entries, timings);
+
+  logTeamRun("team-conmebol", timings, Date.now() - startedAt);
 
   return {
     type: "generated",
