@@ -3,6 +3,8 @@ import Club from "../../../models/Club.js";
 import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
 
+import { elapsedMs } from "../diagnostics/timing.js";
+
 const GRID_SIZE = 3;
 
 const MAX_VALID_PLAYERS_PER_CELL = 50;
@@ -683,6 +685,37 @@ function entityForMixed(id, snapshot) {
 }
 
 /* =========================================================
+   INSTRUMENTACIÓN POR CONSULTA
+========================================================= */
+
+/**
+ * Mide UNA consulta del snapshot sin agregar consultas ni
+ * serializar documentos:
+ *
+ * - El timer arranca cuando la consulta se CREA (las cuatro
+ *   se crean de forma síncrona y siguen concurrentes dentro
+ *   del Promise.all).
+ * - La duración se cierra cuando ESA consulta resuelve, no
+ *   cuando resuelve el lote completo.
+ * - Solo se registran duración y cantidad de documentos.
+ *
+ * El registro pertenece a una carga fresca; los cache hits
+ * de memoria jamás lo tocan.
+ */
+function measureSnapshotQuery(queries, key, runQuery) {
+  const startedAt = performance.now();
+
+  return runQuery().then((docs) => {
+    queries[key] = {
+      durationMs: elapsedMs(startedAt),
+      count: Array.isArray(docs) ? docs.length : 0,
+    };
+
+    return docs;
+  });
+}
+
+/* =========================================================
    SNAPSHOT COMPARTIDO Y CACHÉ
 
    IMPORTANTE:
@@ -715,77 +748,104 @@ async function loadSharedSnapshot() {
   const queryStartedAt = Date.now();
 
   const pendingSnapshot = (async () => {
+    /* Métricas individuales de las 4 consultas del snapshot
+       (solo se registran en la carga fresca; los cache hits
+       de memoria no pasan por acá). */
+    const queries = {};
+    const loadStartedAt = performance.now();
+
     const [rawPlayers, rawClubs, rawCompetitions, rawAchievements] =
       await Promise.all([
         // No establecer popularity mínima en esta consulta.
         // Los jugadores menos populares también son respuestas válidas.
-        Player.find({})
-          .select(
-            [
-              "_id",
-              "fullName",
-              "name",
-              "shortName",
-              "profileImage",
-              "popularity",
-              "clubs",
-              "leagues",
-              "competitions",
-              "currentClub.clubId",
-              "currentClub.leagueId",
-              "careerHistory.clubId",
-              "careerHistory.leagueId",
-              "careerHistory.competitionId",
-              "clubStats.clubId",
-              "clubStats.goals",
-              "clubStats.assists",
-              "clubStats.appearances",
-              "competitionStats.competitionId",
-              "positions",
-              "nationalities",
-              "achievements",
-            ].join(" "),
-          )
-          .lean(),
+        measureSnapshotQuery(queries, "players", () =>
+          Player.find({})
+            .select(
+              [
+                "_id",
+                "fullName",
+                "name",
+                "shortName",
+                "profileImage",
+                "popularity",
+                "clubs",
+                "leagues",
+                "competitions",
+                "currentClub.clubId",
+                "currentClub.leagueId",
+                "careerHistory.clubId",
+                "careerHistory.leagueId",
+                "careerHistory.competitionId",
+                "clubStats.clubId",
+                "clubStats.goals",
+                "clubStats.assists",
+                "clubStats.appearances",
+                "competitionStats.competitionId",
+                "positions",
+                "nationalities",
+                "achievements.achievementId",
+                "achievements.achievementName",
+                "achievements.sourceTitle",
+                "achievements.needsReview",
+                /* getAchievementIds y getAchievementAssociationNames
+                   tambien leen defensivamente estos campos para
+                   documentos historicos escritos fuera del schema
+                   actual (title, name, shortName, _id propio o
+                   anidado). Si no existen, Mongo no devuelve nada. */
+                "achievements.title",
+                "achievements.name",
+                "achievements.shortName",
+                "achievements._id",
+                "achievements.achievement._id",
+              ].join(" "),
+            )
+            .lean(),
+        ),
 
-        Club.find({
-          probability: { $gt: 0 },
-        })
-          .select("_id name shortName fullName logoUrl logo probability")
-          .lean(),
+        measureSnapshotQuery(queries, "clubs", () =>
+          Club.find({
+            probability: { $gt: 0 },
+          })
+            .select("_id name shortName fullName logoUrl logo probability")
+            .lean(),
+        ),
 
-        Competition.find({
-          probability: { $gt: 0 },
-        })
-          .select(
-            "_id name shortName fullName logoUrl logo type scope probability",
-          )
-          .lean(),
+        measureSnapshotQuery(queries, "competitions", () =>
+          Competition.find({
+            probability: { $gt: 0 },
+          })
+            .select(
+              "_id name shortName fullName logoUrl logo type scope probability",
+            )
+            .lean(),
+        ),
 
-        Achievement.find({
-          enabled: true,
-          needsReview: { $ne: true },
-          importance: { $gt: MIN_ACHIEVEMENT_IMPORTANCE },
-        })
-          .select(
-            [
-              "_id",
-              "name",
-              "shortName",
-              "slug",
-              "category",
-              "image",
-              "imageUrl",
-              "competitionId",
-              "relatedCompetitionIds",
-              "enabled",
-              "needsReview",
-              "importance",
-              "aliases",
-              "transfermarktNames",
-            ].join(" "),
-          )
-          .lean(),
+        measureSnapshotQuery(queries, "achievements", () =>
+          Achievement.find({
+            enabled: true,
+            needsReview: { $ne: true },
+            importance: { $gt: MIN_ACHIEVEMENT_IMPORTANCE },
+          })
+            .select(
+              [
+                "_id",
+                "name",
+                "shortName",
+                "slug",
+                "category",
+                "image",
+                "imageUrl",
+                "competitionId",
+                "relatedCompetitionIds",
+                "enabled",
+                "needsReview",
+                "importance",
+                "aliases",
+                "transfermarktNames",
+              ].join(" "),
+            )
+            .lean(),
+        ),
       ]);
 
     // Todos los jugadores se conservan, incluidos los de popularity < 1000.
@@ -815,6 +875,18 @@ async function loadSharedSnapshot() {
     const positionNamesById = buildPositionNamesIndex(players);
     const nationalityDataById = buildNationalityIndex(players);
     const achievementNameIndex = buildAchievementNameIndex(achievementsById);
+
+    console.info("[Grid] Snapshot cargado", {
+      cacheHit: false,
+
+      /* Duracion de las 4 consultas de carga (solo en la
+         carga fresca; los cache hits de memoria reportan 0). */
+      loadDurationMs: elapsedMs(loadStartedAt),
+
+      /* Metricas por consulta: coleccion, duracion y cantidad
+         de documentos recuperados. Solo en carga fresca. */
+      queries,
+    });
 
     return {
       players,
@@ -1624,4 +1696,23 @@ export async function generateGridMixedContent({ context, scopeId }) {
     scopeId,
     gameType: "grid-mixed",
   });
+}
+
+/* =========================================================
+   EXPORTS SOLO PARA TESTS
+   =========================================================
+
+   No alteran ninguna logica de generacion. getAchievementIds
+   permite verificar el matcheo de logros (achievementId,
+   achievementName, sourceTitle, exclusion de needsReview) con
+   datos simulados. El hook limpia el cache de snapshot entre
+   escenarios de test con datos simulados distintos.
+========================================================= */
+
+export { buildAchievementNameIndex, getAchievementIds };
+
+export function resetSnapshotCacheForTests() {
+  sharedSnapshot = null;
+  sharedSnapshotPromise = null;
+  sharedSnapshotExpiresAt = 0;
 }

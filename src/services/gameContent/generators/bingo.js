@@ -1543,6 +1543,37 @@ function selectObjectives(objectivePool) {
 }
 
 /* =========================================================
+ * INSTRUMENTACIÓN POR CONSULTA
+ * ======================================================= */
+
+/**
+ * Mide UNA consulta del snapshot sin agregar consultas ni
+ * serializar documentos:
+ *
+ * - El timer arranca cuando la consulta se CREA (las cuatro
+ *   se crean de forma síncrona y siguen concurrentes dentro
+ *   del Promise.all).
+ * - La duración se cierra cuando ESA consulta resuelve, no
+ *   cuando resuelve el lote completo.
+ * - Solo se registran duración y cantidad de documentos.
+ *
+ * El registro pertenece a una carga fresca; los cache hits
+ * de memoria jamás lo tocan.
+ */
+function measureSnapshotQuery(queries, key, runQuery) {
+  const startedAt = performance.now();
+
+  return runQuery().then((docs) => {
+    queries[key] = {
+      durationMs: elapsedMs(startedAt),
+      count: Array.isArray(docs) ? docs.length : 0,
+    };
+
+    return docs;
+  });
+}
+
+/* =========================================================
  * CARGA Y CACHÉ DEL SNAPSHOT
  * ======================================================= */
 
@@ -1575,85 +1606,96 @@ async function loadSnapshot() {
   }
 
   const pending = (async () => {
+    /* Métricas individuales de las 4 consultas del snapshot
+       (solo se registran en la carga fresca; los cache hits
+       de memoria no pasan por acá). */
+    const queries = {};
+
     const [rawPlayers, rawClubs, rawCompetitions, rawAchievementCatalog] =
       await Promise.all([
-        Player.find({
-          _id: { $exists: true },
-          profileImage: {
-            $type: "string",
-            $nin: ["", null],
-          },
-        })
-          .select(
-            [
-              "_id",
-              "fullName",
-              "shortName",
-              "profileImage",
-              "popularity",
-              "clubs",
-              "leagues",
-              "competitions",
-              "currentClub.clubId",
-              "currentClub.leagueId",
-              "careerHistory.clubId",
-              "careerHistory.leagueId",
-              "careerHistory.competitionId",
-              "clubStats.clubId",
-              "clubStats.goals",
-              "clubStats.assists",
-              "clubStats.appearances",
-              "clubStats.matches",
-              "competitionStats.competitionId",
-              "positions",
-              "position",
-              "nationalities",
-              "nationality",
-              "totals",
-              "achievements.achievementId",
-              "achievements.achievementName",
-              "achievements.sourceTitle",
-              "achievements.needsReview",
-              "achievements.count",
-              "achievements.details",
-            ].join(" "),
-          )
-          .lean(),
+        measureSnapshotQuery(queries, "players", () =>
+          Player.find({
+            _id: { $exists: true },
+            profileImage: {
+              $type: "string",
+              $nin: ["", null],
+            },
+          })
+            .select(
+              [
+                "_id",
+                "fullName",
+                "shortName",
+                "profileImage",
+                "popularity",
+                "clubs",
+                "leagues",
+                "competitions",
+                "currentClub.clubId",
+                "currentClub.leagueId",
+                "careerHistory.clubId",
+                "careerHistory.leagueId",
+                "careerHistory.competitionId",
+                "clubStats.clubId",
+                "clubStats.goals",
+                "clubStats.assists",
+                "clubStats.appearances",
+                "clubStats.matches",
+                "competitionStats.competitionId",
+                "positions",
+                "position",
+                "nationalities",
+                "nationality",
+                "totals",
+                "achievements.achievementId",
+                "achievements.achievementName",
+                "achievements.sourceTitle",
+                "achievements.needsReview",
+              ].join(" "),
+            )
+            .lean(),
+        ),
 
         // Se cargan todos los clubes para resolver trayectorias históricas.
-        Club.find({})
-          .select("_id name shortName logoUrl logo probability")
-          .lean(),
+        measureSnapshotQuery(queries, "clubs", () =>
+          Club.find({})
+            .select("_id name shortName logoUrl logo probability")
+            .lean(),
+        ),
 
-        Competition.find({
-          probability: { $gt: 0 },
-        })
-          .select("_id name shortName logoUrl logo probability")
-          .lean(),
+        measureSnapshotQuery(queries, "competitions", () =>
+          Competition.find({
+            probability: { $gt: 0 },
+          })
+            .select("_id name shortName logoUrl logo probability")
+            .lean(),
+        ),
 
-        Achievement.find({
-          importance: {
-            $gt: MIN_ACHIEVEMENT_IMPORTANCE,
-          },
-        })
-          .select(
-            [
-              "_id",
-              "name",
-              "shortName",
-              "slug",
-              "aliases",
-              "transfermarktNames",
-              "category",
-              "description",
-              "importance",
-              "image",
-              "competitionId",
-              "enabled",
-              "needsReview",
-            ].join(" "),
-          )
-          .lean(),
+        measureSnapshotQuery(queries, "achievements", () =>
+          Achievement.find({
+            importance: {
+              $gt: MIN_ACHIEVEMENT_IMPORTANCE,
+            },
+          })
+            .select(
+              [
+                "_id",
+                "name",
+                "shortName",
+                "slug",
+                "aliases",
+                "transfermarktNames",
+                "category",
+                "description",
+                "importance",
+                "image",
+                "competitionId",
+                "enabled",
+                "needsReview",
+              ].join(" "),
+            )
+            .lean(),
+        ),
       ]);
 
     const players = (rawPlayers || [])
@@ -1690,6 +1732,7 @@ async function loadSnapshot() {
     };
 
     console.info("[Bingo] Snapshot cargado", {
+      cacheHit: false,
       playersFound: (rawPlayers || []).length,
       playersWithImage: players.length,
       clubs: clubsById.size,
@@ -1729,6 +1772,10 @@ async function loadSnapshot() {
       /* Duracion de las 4 consultas de carga (solo en la carga
          fresca; los cache hits de memoria reportan 0). */
       loadDurationMs: elapsedMs(loadStartedAt),
+
+      /* Metricas por consulta: coleccion, duracion y cantidad
+         de documentos recuperados. Solo en carga fresca. */
+      queries,
     });
 
     return snapshot;
@@ -2229,7 +2276,22 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
       objective.category === "stat" && objective.statScope === "club",
   );
 
-  const currentClubDistribution = getCurrentClubDistribution(playerPool);
+  /* El pool contiene objetos normalizados por playerForContent
+     (solo _id, nombre, imagen y popularidad), por lo que NO
+     conservan currentClub. Para el diagnostico se resuelven los
+     documentos ORIGINALES del snapshot por _id: la distribucion
+     representa a los jugadores realmente seleccionados sin
+     agregar currentClub al payload del juego. */
+  const poolDocsById = new Map(
+    generationSnapshot.players.map((player) => [
+      normalizeId(player._id),
+      player,
+    ]),
+  );
+
+  const currentClubDistribution = getCurrentClubDistribution(
+    playerPool.map((player) => poolDocsById.get(player._id) || player),
+  );
 
   console.info("[Bingo] Grilla generada", {
     context,
@@ -2301,4 +2363,25 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
       maxPlayerPool: PLAYER_POOL_SIZE,
     },
   });
+}
+
+/* =========================================================
+ * EXPORTS SOLO PARA TESTS
+ * =======================================================
+ *
+ * Funciones puras del matcheo de logros, expuestas para
+ * verificar con datos simulados la preservacion de
+ * achievementId, el matcheo por achievementName/sourceTitle y
+ * la exclusion de needsReview. No alteran ninguna logica.
+ *
+ * El hook limpia el cache de snapshot entre escenarios de test
+ * con datos simulados distintos; no se usa en produccion.
+ */
+
+export { buildAchievementNameIndex, getPlayerAchievementMatches };
+
+export function resetSnapshotCacheForTests() {
+  cachedSnapshot = null;
+  cachedSnapshotExpiresAt = 0;
+  snapshotPromise = null;
 }
