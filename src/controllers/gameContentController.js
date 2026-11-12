@@ -372,12 +372,27 @@ export const resolveBatchGameContent = async (req, res) => {
        1 QUERY
     ===================================================== */
 
-    const manualStartedAt = Date.now();
+    /* Fase manual: métricas por etapa (solo lectura del
+       reloj; no alteran consultas ni resultados). Las etapas
+       son secuenciales entre sí; la hidratación corre en
+       Promise.all y su métrica es el tiempo real del bloque
+       completo, no la suma de los juegos individuales. */
+    const manualStartedAt = now();
+
+    let manualFindMs = 0;
+    let manualSelectionMs = 0;
+    let manualHydrationContextMs = 0;
+    let manualHydrateMs = 0;
+    let manualDocsFound = 0;
+    let manualVariantsSelected = 0;
+    let manualGamesReturned = 0;
 
     if (manualGames.length) {
       const manualTypes = [
         ...new Set(manualGames.map((game) => game.gameType)),
       ];
+
+      const manualFindStartedAt = now();
 
       const contents = await GameContent.find({
         context,
@@ -393,9 +408,14 @@ export const resolveBatchGameContent = async (req, res) => {
         })
         .lean();
 
+      manualFindMs = elapsedMs(manualFindStartedAt);
+      manualDocsFound = contents.length;
+
       /* ===================================================
          GROUP BY GAME TYPE
       =================================================== */
+
+      const manualSelectionStartedAt = now();
 
       const grouped = {};
 
@@ -424,18 +444,27 @@ export const resolveBatchGameContent = async (req, res) => {
         }
       }
 
+      manualSelectionMs = elapsedMs(manualSelectionStartedAt);
+      manualVariantsSelected = selectedContents.length;
+
       /* ===================================================
          BUILD HYDRATION CONTEXT
       =================================================== */
+
+      const manualHydrationContextStartedAt = now();
 
       const hydrationContext = await buildHydrationContext(selectedContents, {
         context,
         scopeId: objectScopeId,
       });
 
+      manualHydrationContextMs = elapsedMs(manualHydrationContextStartedAt);
+
       /* ===================================================
          HYDRATE
       =================================================== */
+
+      const manualHydrateStartedAt = now();
 
       await Promise.all(
         selectedContents.map(async (selected) => {
@@ -449,15 +478,30 @@ export const resolveBatchGameContent = async (req, res) => {
 
           if (hydrated) {
             results[selected.gameType] = hydrated;
+            manualGamesReturned += 1;
           }
         }),
       );
+
+      manualHydrateMs = elapsedMs(manualHydrateStartedAt);
     }
 
     console.log("[GameContent] Contenidos manuales procesados", {
       requestId,
       count: manualGames.length,
-      durationMs: Date.now() - manualStartedAt,
+      durationMs: elapsedMs(manualStartedAt),
+
+      /* Métricas por etapa: find, selección diaria, contexto de
+         hidratación e hidratación (tiempo real del bloque
+         concurrente). manualTotalMs cubre la fase completa. */
+      manualTotalMs: elapsedMs(manualStartedAt),
+      manualFindMs,
+      manualSelectionMs,
+      manualHydrationContextMs,
+      manualHydrateMs,
+      manualDocsFound,
+      manualVariantsSelected,
+      manualGamesReturned,
     });
 
     /* =====================================================
