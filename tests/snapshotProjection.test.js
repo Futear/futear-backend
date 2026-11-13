@@ -5,8 +5,13 @@
  *   Bingo: sin achievements.count ni achievements.details.
  *   Grid:  4 rutas de logros (+ rutas legacy defensivas) en
  *          lugar del array completo.
- *   Ambos: 4 consultas por carga fresca (una por coleccion),
- *          filtros intactos y metricas por consulta.
+ *   Ambos: 4 consultas por carga fresca (una por coleccion)
+ *          y metricas por consulta. S-O1: la consulta de
+ *          Player es COMPARTIDA (Player.find({}) con
+ *          proyeccion union); Bingo filtra por imagen en
+ *          Node (hasProfileImage, superconjunto estrico del
+ *          filtro Mongo anterior aplicado sobre el mismo
+ *          conjunto final).
  *   Grid:  reutilizacion del snapshot compartido entre
  *          grid-clubs y grid-mixed (4 consultas en TOTAL).
  */
@@ -17,6 +22,10 @@ import {
   generateBingoContent,
   resetSnapshotCacheForTests as resetBingoSnapshotCache,
 } from "../src/services/gameContent/generators/bingo.js";
+
+import {
+  resetSharedPlayerSnapshotForTests,
+} from "../src/services/gameContent/generators/playerSnapshot.js";
 
 import {
   generateGridClubsContent,
@@ -40,6 +49,7 @@ const EXPECTED_FINDS = { Player: 1, Club: 1, Competition: 1, Achievement: 1 };
 
 test("bingo: proyeccion sin count/details, 4 consultas y metricas por consulta", async () => {
   resetBingoSnapshotCache();
+  resetSharedPlayerSnapshotForTests();
 
   const record = createRecord();
   installSnapshotStubs(record, { includeDetails: true });
@@ -55,11 +65,11 @@ test("bingo: proyeccion sin count/details, 4 consultas y metricas por consulta",
   /* Cantidad de consultas SIN cambios. */
   assert.deepEqual(record.find, EXPECTED_FINDS);
 
-  /* Filtros SIN cambios. */
-  assert.deepEqual(record.playerFilters[0], {
-    _id: { $exists: true },
-    profileImage: { $type: "string", $nin: ["", null] },
-  });
+  /* Filtros. S-O1: el filtro de Player es el COMPARTIDO
+     ({}, igual al de Grid); el filtro de imagen de Bingo
+     vive ahora en Node (hasProfileImage) y produce el mismo
+     conjunto final — verificado en playerSnapshot.test.js. */
+  assert.deepEqual(record.playerFilters[0], {});
   assert.deepEqual(record.clubFilters[0], {});
   assert.deepEqual(record.competitionFilters[0], { probability: { $gt: 0 } });
   assert.deepEqual(record.achievementFilters[0], { importance: { $gt: 70 } });
@@ -131,6 +141,7 @@ test("bingo: proyeccion sin count/details, 4 consultas y metricas por consulta",
 
 test("grid: proyeccion con rutas de logros y metricas por consulta", async () => {
   resetGridSnapshotCache();
+  resetSharedPlayerSnapshotForTests();
 
   const record = createRecord();
   installSnapshotStubs(record, { includeDetails: false });

@@ -1,4 +1,7 @@
-import Player from "../../../models/Player.js";
+import {
+  loadSharedPlayerSnapshot,
+  resetSharedPlayerSnapshotForTests,
+} from "./playerSnapshot.js";
 import Club from "../../../models/Club.js";
 import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
@@ -164,7 +167,12 @@ function hasProfileImage(player) {
 }
 
 function getPlayerName(player) {
-  return player?.fullName || player?.shortName || player?.name || "Jugador";
+  /* SIN fallback a player?.name: `name` nunca formo parte
+     de la proyeccion de Bingo (solo la de Grid); la
+     proyeccion compartida SI lo expone y este fallback
+     cambiaria los nombres de documentos legacy. Se
+     preserva el comportamiento actual exacto. */
+  return player?.fullName || player?.shortName || "Jugador";
 }
 
 function playerForContent(player) {
@@ -1613,48 +1621,22 @@ async function loadSnapshot() {
 
     const [rawPlayers, rawClubs, rawCompetitions, rawAchievementCatalog] =
       await Promise.all([
-        measureSnapshotQuery(queries, "players", () =>
-          Player.find({
-            _id: { $exists: true },
-            profileImage: {
-              $type: "string",
-              $nin: ["", null],
-            },
-          })
-            .select(
-              [
-                "_id",
-                "fullName",
-                "shortName",
-                "profileImage",
-                "popularity",
-                "clubs",
-                "leagues",
-                "competitions",
-                "currentClub.clubId",
-                "currentClub.leagueId",
-                "careerHistory.clubId",
-                "careerHistory.leagueId",
-                "careerHistory.competitionId",
-                "clubStats.clubId",
-                "clubStats.goals",
-                "clubStats.assists",
-                "clubStats.appearances",
-                "clubStats.matches",
-                "competitionStats.competitionId",
-                "positions",
-                "position",
-                "nationalities",
-                "nationality",
-                "totals",
-                "achievements.achievementId",
-                "achievements.achievementName",
-                "achievements.sourceTitle",
-                "achievements.needsReview",
-              ].join(" "),
-            )
-            .lean(),
-        ),
+        /* S-O1: la consulta de jugadores es COMPARTIDA con
+           Grid (una sola ejecucion por generacion fria). El
+           derive de Bingo (filtro de imagen + sort) no
+           cambia. */
+        loadSharedPlayerSnapshot().then((sharedResult) => {
+          queries.players =
+            sharedResult.query ??
+            {
+              durationMs: 0,
+              count: (sharedResult.players || []).length,
+            };
+
+          queries.players.source = sharedResult.status;
+
+          return sharedResult.players;
+        }),
 
         // Se cargan todos los clubes para resolver trayectorias históricas.
         measureSnapshotQuery(queries, "clubs", () =>
@@ -1733,6 +1715,10 @@ async function loadSnapshot() {
 
     console.info("[Bingo] Snapshot cargado", {
       cacheHit: false,
+
+      /* S-O1: playersFound cuenta TODOS los documentos del
+         snapshot compartido (la consulta ya no filtra por
+         imagen; el conjunto efectivo es playersWithImage). */
       playersFound: (rawPlayers || []).length,
       playersWithImage: players.length,
       clubs: clubsById.size,
@@ -2384,4 +2370,8 @@ export function resetSnapshotCacheForTests() {
   cachedSnapshot = null;
   cachedSnapshotExpiresAt = 0;
   snapshotPromise = null;
+
+  /* El snapshot de jugadores es COMPARTIDO con grid (S-O1):
+     el reset de tests lo limpia tambien. */
+  resetSharedPlayerSnapshotForTests();
 }

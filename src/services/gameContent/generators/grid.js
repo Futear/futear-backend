@@ -1,4 +1,7 @@
-import Player from "../../../models/Player.js";
+import {
+  loadSharedPlayerSnapshot,
+  resetSharedPlayerSnapshotForTests,
+} from "./playerSnapshot.js";
 import Club from "../../../models/Club.js";
 import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
@@ -758,49 +761,23 @@ async function loadSharedSnapshot() {
       await Promise.all([
         // No establecer popularity mínima en esta consulta.
         // Los jugadores menos populares también son respuestas válidas.
-        measureSnapshotQuery(queries, "players", () =>
-          Player.find({})
-            .select(
-              [
-                "_id",
-                "fullName",
-                "name",
-                "shortName",
-                "profileImage",
-                "popularity",
-                "clubs",
-                "leagues",
-                "competitions",
-                "currentClub.clubId",
-                "currentClub.leagueId",
-                "careerHistory.clubId",
-                "careerHistory.leagueId",
-                "careerHistory.competitionId",
-                "clubStats.clubId",
-                "clubStats.goals",
-                "clubStats.assists",
-                "clubStats.appearances",
-                "competitionStats.competitionId",
-                "positions",
-                "nationalities",
-                "achievements.achievementId",
-                "achievements.achievementName",
-                "achievements.sourceTitle",
-                "achievements.needsReview",
-                /* getAchievementIds y getAchievementAssociationNames
-                   tambien leen defensivamente estos campos para
-                   documentos historicos escritos fuera del schema
-                   actual (title, name, shortName, _id propio o
-                   anidado). Si no existen, Mongo no devuelve nada. */
-                "achievements.title",
-                "achievements.name",
-                "achievements.shortName",
-                "achievements._id",
-                "achievements.achievement._id",
-              ].join(" "),
-            )
-            .lean(),
-        ),
+        /* S-O1: la consulta de jugadores es COMPARTIDA con
+           Bingo (una sola ejecucion por generacion fria).
+           Mismo filtro ({}) y proyeccion union: Grid
+           conserva TODOS sus jugadores y campos; los 4
+           campos extra son rutas que solo leia Bingo. */
+        loadSharedPlayerSnapshot().then((sharedResult) => {
+          queries.players =
+            sharedResult.query ??
+            {
+              durationMs: 0,
+              count: (sharedResult.players || []).length,
+            };
+
+          queries.players.source = sharedResult.status;
+
+          return sharedResult.players;
+        }),
 
         measureSnapshotQuery(queries, "clubs", () =>
           Club.find({
@@ -1715,4 +1692,8 @@ export function resetSnapshotCacheForTests() {
   sharedSnapshot = null;
   sharedSnapshotPromise = null;
   sharedSnapshotExpiresAt = 0;
+
+  /* El snapshot de jugadores es COMPARTIDO con bingo (S-O1):
+     el reset de tests lo limpia tambien. */
+  resetSharedPlayerSnapshotForTests();
 }
