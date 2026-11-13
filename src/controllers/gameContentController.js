@@ -13,6 +13,11 @@ import {
 
 import { buildHydrationContext } from "../services/gameContent/hydration/buildHydrationContext.js";
 
+import {
+  buildManualCacheKey,
+  resolveManualBatch,
+} from "../services/gameContent/manual/manualContentCache.js";
+
 import { randomUUID } from "node:crypto";
 
 import {
@@ -387,103 +392,187 @@ export const resolveBatchGameContent = async (req, res) => {
     let manualVariantsSelected = 0;
     let manualGamesReturned = 0;
 
+    /* A-O1: estado de cache de ESTA peticion (solo con
+       juegos manuales en el request):
+       - "miss": esta peticion ejecuto la fase manual.
+       - "hit": reutilizo una entrada ya resuelta (0
+         trabajo de find/seleccion/contexto/hidratacion).
+       - "shared": espero la promesa in-flight de otra
+         peticion con la misma clave; manualTotalMs
+         incluye esa espera real. */
+    let manualCacheStatus = "miss";
+    let manualCacheAgeMs = null;
+
     if (manualGames.length) {
       const manualTypes = [
         ...new Set(manualGames.map((game) => game.gameType)),
       ];
 
-      const manualFindStartedAt = now();
+      /* =================================================
+         CLAVE DE CACHE (A-O1)
 
-      const contents = await GameContent.find({
-        context,
-        scopeId: context === "global" ? null : objectScopeId,
-        enabled: true,
-        gameType: {
-          $in: manualTypes,
-        },
-      })
-        .sort({
-          gameType: 1,
-          order: 1,
-        })
-        .lean();
+         context + scopeId (ObjectId o null; el entityId es
+         un identificador DISTINTO del frontend y NO afecta
+         la salida manual — supuesto verificado por tests) +
+         day (rotacion diaria) + subset de tipos ordenado.
+      ================================================= */
 
-      manualFindMs = elapsedMs(manualFindStartedAt);
-      manualDocsFound = contents.length;
-
-      /* ===================================================
-         GROUP BY GAME TYPE
-      =================================================== */
-
-      const manualSelectionStartedAt = now();
-
-      const grouped = {};
-
-      for (const content of contents) {
-        if (!grouped[content.gameType]) {
-          grouped[content.gameType] = [];
-        }
-
-        grouped[content.gameType].push(content);
-      }
-
-      /* ===================================================
-         SELECT CONTENT BY DAY
-      =================================================== */
-
-      const selectedContents = [];
-
-      for (const gameType of manualTypes) {
-        const selected = selectContentByDay(grouped[gameType] || [], day);
-
-        if (selected?.payload) {
-          selectedContents.push({
-            ...selected,
-            gameType,
-          });
-        }
-      }
-
-      manualSelectionMs = elapsedMs(manualSelectionStartedAt);
-      manualVariantsSelected = selectedContents.length;
-
-      /* ===================================================
-         BUILD HYDRATION CONTEXT
-      =================================================== */
-
-      const manualHydrationContextStartedAt = now();
-
-      const hydrationContext = await buildHydrationContext(selectedContents, {
+      const manualCacheKey = buildManualCacheKey({
         context,
         scopeId: objectScopeId,
+        day,
+        manualTypes,
       });
 
-      manualHydrationContextMs = elapsedMs(manualHydrationContextStartedAt);
+      /* =================================================
+         FASE MANUAL COMPLETA
 
-      /* ===================================================
-         HYDRATE
-      =================================================== */
+         Encapsulada para poder compartirla con peticiones
+         simultaneas de la misma clave (in-flight). Sin
+         cache, ejecuta EXACTAMENTE el mismo trabajo que
+         antes: mismo find, mismo filtro, mismo sort, misma
+         seleccion, mismo contexto, misma hidratacion.
+         Escribe SUS metricas de etapa en las lets del scope
+         exterior y devuelve resultados + contadores.
+      ================================================= */
 
-      const manualHydrateStartedAt = now();
+      const runManualPhase = async () => {
+        const manualFindStartedAt = now();
 
-      await Promise.all(
-        selectedContents.map(async (selected) => {
-          const hydrated = await hydrateGameContent({
-            gameType: selected.gameType,
-            content: selected.payload,
-            context,
-            scopeId: objectScopeId,
-            hydrationContext,
-          });
+        const contents = await GameContent.find({
+          context,
+          scopeId: context === "global" ? null : objectScopeId,
+          enabled: true,
+          gameType: {
+            $in: manualTypes,
+          },
+        })
+          .sort({
+            gameType: 1,
+            order: 1,
+          })
+          .lean();
 
-          if (hydrated) {
-            results[selected.gameType] = hydrated;
-            manualGamesReturned += 1;
+        manualFindMs = elapsedMs(manualFindStartedAt);
+        manualDocsFound = contents.length;
+
+        /* ===============================================
+           GROUP BY GAME TYPE
+        =============================================== */
+
+        const manualSelectionStartedAt = now();
+
+        const grouped = {};
+
+        for (const content of contents) {
+          if (!grouped[content.gameType]) {
+            grouped[content.gameType] = [];
           }
-        }),
-      );
 
-      manualHydrateMs = elapsedMs(manualHydrateStartedAt);
+          grouped[content.gameType].push(content);
+        }
+
+        /* ===============================================
+           SELECT CONTENT BY DAY
+        =============================================== */
+
+        const selectedContents = [];
+
+        for (const gameType of manualTypes) {
+          const selected = selectContentByDay(grouped[gameType] || [], day);
+
+          if (selected?.payload) {
+            selectedContents.push({
+              ...selected,
+              gameType,
+            });
+          }
+        }
+
+        manualSelectionMs = elapsedMs(manualSelectionStartedAt);
+
+        /* ===============================================
+           BUILD HYDRATION CONTEXT
+        =============================================== */
+
+        const manualHydrationContextStartedAt = now();
+
+        const hydrationContext = await buildHydrationContext(selectedContents, {
+          context,
+          scopeId: objectScopeId,
+        });
+
+        manualHydrationContextMs = elapsedMs(manualHydrationContextStartedAt);
+
+        /* ===============================================
+           HYDRATE
+        =============================================== */
+
+        const manualHydrateStartedAt = now();
+
+        /* Resultados PROPIOS de esta ejecucion: cada request
+           copia hacia su `results` sin compartir referencias
+           con otros requests ni con el cache. */
+        const manualResults = {};
+        let manualPhaseGamesReturned = 0;
+
+        await Promise.all(
+          selectedContents.map(async (selected) => {
+            const hydrated = await hydrateGameContent({
+              gameType: selected.gameType,
+              content: selected.payload,
+              context,
+              scopeId: objectScopeId,
+              hydrationContext,
+            });
+
+            if (hydrated) {
+              manualResults[selected.gameType] = hydrated;
+              manualPhaseGamesReturned += 1;
+            }
+          }),
+        );
+
+        manualHydrateMs = elapsedMs(manualHydrateStartedAt);
+
+        /* Solo es cacheable la fase COMPLETA: todo tipo
+           solicitado seleccionado y todos los hydrators
+           resolvieron. Respuestas incompletas NUNCA se
+           guardan: el siguiente request reintenta el flujo
+           completo (comportamiento actual preservado). */
+        const complete =
+          selectedContents.length === manualTypes.length &&
+          manualPhaseGamesReturned === selectedContents.length;
+
+        return {
+          results: manualResults,
+          variantsSelected: selectedContents.length,
+          gamesReturned: manualPhaseGamesReturned,
+          complete,
+        };
+      };
+
+      /* =================================================
+         RESOLVER: hit / shared / miss
+
+         Cada request recibe una COPIA fresca de los
+         resultados (JSON-equivalente a recalcularlos) y
+         conserva su propio requestId, log y respuesta.
+      ================================================= */
+
+      const manualBatch = await resolveManualBatch({
+        key: manualCacheKey,
+        run: runManualPhase,
+      });
+
+      manualCacheStatus = manualBatch.status;
+      manualCacheAgeMs = manualBatch.ageMs;
+      manualVariantsSelected = manualBatch.variantsSelected;
+      manualGamesReturned = manualBatch.gamesReturned;
+
+      for (const [gameType, value] of Object.entries(manualBatch.results)) {
+        results[gameType] = value;
+      }
     }
 
     console.log("[GameContent] Contenidos manuales procesados", {
@@ -502,6 +591,24 @@ export const resolveBatchGameContent = async (req, res) => {
       manualDocsFound,
       manualVariantsSelected,
       manualGamesReturned,
+
+      /* Estado de cache de ESTA peticion. En hit se agrega
+         la edad de la entrada; en miss/shared el campo se
+         omite. Con cero juegos manuales el cache no
+         interviene y el log queda identico al anterior. */
+      ...(manualGames.length > 0
+        ? {
+            manualCacheStatus,
+            ...(manualCacheAgeMs === null
+              ? {}
+              : {
+                  manualCacheAgeMs: Math.max(
+                    0,
+                    Math.round(manualCacheAgeMs),
+                  ),
+                }),
+          }
+        : {}),
     });
 
     /* =====================================================
