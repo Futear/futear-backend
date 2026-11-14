@@ -4,7 +4,7 @@
  * y validación de fecha calendario -> HTTP 400.
  *
  * La referencia esperada usa aritmética civil independiente:
- *   indice = diasCiviles(2026-08-17 -> dayKey) % length
+ *   indice = diasCiviles(2026-07-21 -> dayKey) % length
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,10 +15,10 @@ import {
 } from "../src/services/gameContent/selectContentByDay.js";
 
 /* =========================================================
-   REFERENCIA INDEPENDIENTE (dias civiles desde 2026-08-17)
+   REFERENCIA INDEPENDIENTE (dias civiles desde 2026-07-21)
    ========================================================= */
 
-const START = "2026-08-17";
+const START = "2026-07-21";
 
 function toDayNum(key) {
   return Date.UTC(
@@ -142,4 +142,38 @@ test("fechas futuras lejanas resuelven de forma consistente (wrap determinístic
       sorted[expectedIndex(dayKey, sorted.length)].contentId,
     );
   }
+});
+
+/* =========================================================
+   FECHA BASE DE PRODUCCION (regresion)
+   =========================================================
+
+   El dia 0 de la rotacion manual en produccion es
+   2026-07-21 (restaurado: un commit de backup lo habia
+   movido a 2026-08-17 sin documentacion).
+
+   Esta prueba usa NUMEROS DUROS calculados a mano,
+   INDEPENDIENTES de la constante START de este archivo:
+   si la fecha base vuelve a moverse, falla.
+
+   Con CONTENTS (ordenes 2/0/1) el orden estable es
+   beta(0), gamma(1), alpha(2).
+
+   2026-11-13 son exactamente 115 dias civiles desde
+   2026-07-21 -> 115 % 3 = 1 -> "gamma".
+========================================================= */
+
+test("fecha base de produccion 2026-07-21 (regresion, numeros duros)", () => {
+  const dayKey = "2026-11-13";
+  const index =
+    (Date.UTC(2026, 10, 13) - Date.UTC(2026, 6, 21)) / 86400000;
+
+  assert.equal(index, 115, "2026-07-21 -> 2026-11-13 son 115 dias");
+  assert.equal(index % 3, 1);
+
+  assert.equal(
+    selectContentByDay(CONTENTS, dayKey).contentId,
+    "gamma",
+    "rotacion alineada con la fecha original de produccion",
+  );
 });

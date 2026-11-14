@@ -479,7 +479,7 @@ test("fase manual: 8 juegos resueltos, metricas por etapa y consultas sin cambio
 
   /* Los 8 juegos manuales se siguen resolviendo (sanidad de
      payloads minimos por hydrator). */
-  assert.equal(res.body.data.top.variant, "b");
+  assert.equal(res.body.data.top.variant, "a");
   assert.equal(res.body.data.shirt.shirt._id, SHIRT_ID);
   assert.equal(res.body.data.shirt.shirt.owner._id, SHIRT_CLUB);
   /* hydrateLink devuelve targetPlayer/linkedPlayers normalizados

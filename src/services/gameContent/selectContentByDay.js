@@ -3,7 +3,7 @@
  * Nunca cambiar una vez en producción.
  * Define el día 0 de todas las rotaciones.
  */
-const CONTENT_ROTATION_START_DATE = "2026-08-17";
+const CONTENT_ROTATION_START_DATE = "2026-07-21";
 
 /**
  * Valida YYYY-MM-DD y existencia real del día calendario
@@ -45,7 +45,7 @@ export function isCalendarDayKey(dayKey) {
  *   en servidores con zona con horario de verano, un rango
  *   que cruza una transición DST daba un desvío de ±1 día.
  *
- *   "2026-08-17" -> "2027-06-01" son exactamente 288 días
+ *   "2026-07-21" -> "2027-06-01" son exactamente 315 días
  *   civiles, independientemente del reloj del servidor.
  */
 function daysBetween(startDayKey, currentDayKey) {

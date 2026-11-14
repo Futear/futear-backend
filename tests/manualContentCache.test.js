@@ -540,8 +540,8 @@ test("A-O1: clave — aislamiento por day/context/scopeId/tipos, entityId ignora
     resBase = await runBatch(fullManualGames());
 
     /* distinto day -> rotacion elige la OTRA variante de top
-       (2026-11-13: 88 dias desde 2026-08-17, 88 % 2 = 0 ->
-       order 1 -> variante "a") -> MISS. */
+       (2026-11-13: 115 dias desde 2026-07-21, 115 % 2 = 1,
+       paridad opuesta a 2026-11-12: 114 % 2 = 0) -> MISS. */
     resOtroDia = await runBatch(fullManualGames(), { day: DAY_2 });
 
     /* distinto context -> MISS. */
@@ -587,9 +587,10 @@ test("A-O1: clave — aislamiento por day/context/scopeId/tipos, entityId ignora
      del find; subset: 1 mas. */
   assert.equal(record.gameContentFind, 5);
 
-  /* Rotacion diaria intacta: cada dia su variante. */
-  assert.equal(resBase.body.data.top.variant, "b");
-  assert.equal(resOtroDia.body.data.top.variant, "a");
+  /* Rotacion diaria intacta: cada dia su variante.
+     (2026-07-21: 114 % 2 = 0 -> "a"; 115 % 2 = 1 -> "b".) */
+  assert.equal(resBase.body.data.top.variant, "a");
+  assert.equal(resOtroDia.body.data.top.variant, "b");
 
   const logs = manualLogsOf(captured);
   const statuses = logs.map((log) => log.fields.manualCacheStatus);
@@ -911,7 +912,7 @@ test("A-O1: mutar la respuesta recibida no altera las respuestas siguientes", as
 
     /* El hit entrega el contenido PRISTINO original. */
     assert.equal(JSON.stringify(res2.body), jsonAntesDeMutacion);
-    assert.equal(res2.body.data.top.variant, "b");
+    assert.equal(res2.body.data.top.variant, "a");
     assert.equal(res2.body.data.top.entries.length, 1);
     assert.equal("nuevaPropiedad" in res2.body.data.career.player, false);
   } finally {
