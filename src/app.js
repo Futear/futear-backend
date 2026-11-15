@@ -11,6 +11,7 @@ import connectDB from "./config/db.js";
 import gameContentRoutes from "./routes/gameContentRoutes.js";
 import datasetsRoutes from "./routes/datasetsRoutes.js";
 import searchRoutes from "./routes/searchRoutes.js";
+import coachSearchRoutes from "./routes/coachSearchRoutes.js";
 
 const app = express();
 
@@ -61,6 +62,8 @@ app.use((req, res, next) => {
 });
 
 app.use("/api/players", searchRoutes);
+
+app.use("/api/coaches", coachSearchRoutes);
 
 app.use("/api/datasets", datasetsRoutes);
 

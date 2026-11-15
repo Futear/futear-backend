@@ -246,4 +246,15 @@ router.get("/search", async (req, res) => {
   }
 });
 
+/* =========================================================
+   SHARED SEARCH HELPERS
+
+   Exportados para que otros buscadores (p. ej. el de
+   entrenadores) usen EXACTAMENTE la misma normalizacion,
+   escaping de regex y scoring — sin duplicar logica ni
+   refactorizar este buscador.
+========================================================= */
+
+export { normalize, escapeRegex, getMatchScore };
+
 export default router;
