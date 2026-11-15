@@ -11,6 +11,11 @@ import {
   selectContentByDay,
 } from "../services/gameContent/selectContentByDay.js";
 
+import {
+  isDayKeyWithinAllowedWindow,
+  resolveDayWindowFromEnv,
+} from "../services/gameContent/daily/dayWindow.js";
+
 import { buildHydrationContext } from "../services/gameContent/hydration/buildHydrationContext.js";
 
 import {
@@ -39,6 +44,23 @@ import {
   elapsedMs,
   now,
 } from "../services/gameContent/diagnostics/timing.js";
+
+/* =========================================================
+   BATCH GUARDS
+========================================================= */
+
+/* Logs informativos del batch (estado normal) solo con
+   DEBUG_LOGS. Los warns de anomalias (503, snapshot sin
+   definir, identidad invalida) y TODOS los console.error
+   siguen siendo incondicionales: diagnostico sin ruido. */
+const DEBUG_LOGS = process.env.DEBUG_LOGS === "true";
+
+/* Maximo de entradas por batch. Los scopes reales envian:
+   Global 16 (8 generated + 8 manuales), FutCuervo 8,
+   FutMundial 8. 32 = doble del maximo real: margen para
+   pools rotativos sin abrir la puerta a claves arbitrarias
+   (cada entrada nueva bypassa la cache del Worker). */
+const MAX_BATCH_GAMES = 32;
 
 /* =========================================================
    GENERATED CONTENT
@@ -259,6 +281,35 @@ export const resolveBatchGameContent = async (req, res) => {
       });
     }
 
+    /* =====================================================
+       VENTANA DE DIAS PERMITIDA
+
+       Proteccion contra enumeracion de fechas: fuera de la
+       ventana NO se consulta, genera ni persiste nada
+       (HTTP 400 inmediato, antes del parse de games y de
+       cualquier operacion de MongoDB).
+
+       Default: hoy - 1 .. hoy + 2 dias CIVILES en
+       America/Argentina/Buenos_Aires — cubre el localDay de
+       cualquier visitante, el cambio de dia (tolerancia de
+       1 dia atrasado) y el pre-warm (que prepara el dia
+       siguiente). Ampliable SOLO por env del operador
+       (CONTENT_DAY_WINDOW_*_DAYS), p. ej. en tests. NO es
+       un bypass HTTP.
+    ===================================================== */
+
+    if (
+      !isDayKeyWithinAllowedWindow(
+        day,
+        Date.now(),
+        resolveDayWindowFromEnv(),
+      )
+    ) {
+      return res.status(400).json({
+        error: "Day outside allowed window",
+      });
+    }
+
     if (context !== "global" && !scopeId) {
       return res.status(400).json({
         error: "Missing scopeId",
@@ -282,6 +333,35 @@ export const resolveBatchGameContent = async (req, res) => {
     if (!Array.isArray(parsedGames)) {
       return res.status(400).json({
         error: "Games must be an array",
+      });
+    }
+
+    /* =====================================================
+       LIMITES DEL BATCH
+
+       - Vacio: clave de cache inutil y ningun caller real
+         lo envia (los callers abortan si no hay juegos).
+       - Cap: las entradas forman parte de la clave de cache
+         del Content Worker; sin cap, cada batch nuevo de
+         longitud creciente es un MISS garantizado.
+       - Entradas malformadas: SE PRESERVA el comportamiento
+         actual (se ignoran con continue, no se rechaza el
+         batch).
+       - Duplicados de gameType: SE PRESERVA el
+         comportamiento actual (misma identidad diaria y
+         misma clave -> sin escrituras extra; ningun caller
+         los envia, pero no dependen de ellos).
+    ===================================================== */
+
+    if (parsedGames.length === 0) {
+      return res.status(400).json({
+        error: "Games must not be empty",
+      });
+    }
+
+    if (parsedGames.length > MAX_BATCH_GAMES) {
+      return res.status(400).json({
+        error: "Too many games",
       });
     }
 
@@ -364,7 +444,7 @@ export const resolveBatchGameContent = async (req, res) => {
 
     const results = {};
 
-    console.log("[GameContent] Batch iniciado", {
+    if (DEBUG_LOGS) console.log("[GameContent] Batch iniciado", {
       requestId,
       context,
       day,
@@ -575,7 +655,7 @@ export const resolveBatchGameContent = async (req, res) => {
       }
     }
 
-    console.log("[GameContent] Contenidos manuales procesados", {
+    if (DEBUG_LOGS) console.log("[GameContent] Contenidos manuales procesados", {
       requestId,
       count: manualGames.length,
       durationMs: elapsedMs(manualStartedAt),
@@ -643,7 +723,7 @@ export const resolveBatchGameContent = async (req, res) => {
         const gameStartedAt = Date.now();
 
         try {
-          console.log("[GameContent] Iniciando generacion", {
+          if (DEBUG_LOGS) console.log("[GameContent] Iniciando generacion", {
             requestId,
             gameType,
             context,
@@ -740,7 +820,7 @@ export const resolveBatchGameContent = async (req, res) => {
 
           generatedSourceCounts[snapshotSource] += 1;
 
-          console.log("[GameContent] Juego listo para responder", {
+          if (DEBUG_LOGS) console.log("[GameContent] Juego listo para responder", {
             requestId,
             gameType,
             snapshotSource,
@@ -774,7 +854,7 @@ export const resolveBatchGameContent = async (req, res) => {
       }),
     );
 
-    console.log("[GameContent] Fase generated resuelta", {
+    if (DEBUG_LOGS) console.log("[GameContent] Fase generated resuelta", {
       requestId,
       generatedRequested: generatedGames.length,
       sources: generatedSourceCounts,
@@ -878,7 +958,7 @@ export const resolveBatchGameContent = async (req, res) => {
        RESPONSE
     ===================================================== */
 
-    console.log("[GameContent] Batch listo", {
+    if (DEBUG_LOGS) console.log("[GameContent] Batch listo", {
       requestId,
       context,
       day,

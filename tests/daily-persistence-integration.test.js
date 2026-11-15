@@ -25,6 +25,8 @@ import {
 } from "../src/services/gameContent/daily/identity.js";
 
 /* Timing reducido para las esperas del controlador. */
+process.env.CONTENT_DAY_WINDOW_PAST_DAYS = "400";
+process.env.CONTENT_DAY_WINDOW_FUTURE_DAYS = "400";
 process.env.DAILY_CONTENT_WAIT_TOTAL_MS = "500";
 process.env.DAILY_CONTENT_POLL_MS = "100";
 
