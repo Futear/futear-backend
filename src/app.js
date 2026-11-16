@@ -13,6 +13,8 @@ import datasetsRoutes from "./routes/datasetsRoutes.js";
 import searchRoutes from "./routes/searchRoutes.js";
 import coachSearchRoutes from "./routes/coachSearchRoutes.js";
 
+import { createEmergencyRateLimiter } from "./middleware/rateLimit.js";
+
 const app = express();
 
 connectDB();
@@ -60,6 +62,16 @@ app.use((req, res, next) => {
 
   next();
 });
+
+/* ========================================================
+   Rate limit de emergencia (capa 2, en memoria): protege
+   el origen de solicitudes directas a Railway que eviten
+   Cloudflare. Complementa los bindings de los Workers
+   (capa 1). DESACTIVADO por defecto (RATE_LIMIT_MODE=off).
+   No activar enforce sin resolver el riesgo de la IP de
+   salida compartida de Cloudflare (ver docs del middleware).
+======================================================== */
+app.use(createEmergencyRateLimiter());
 
 app.use("/api/players", searchRoutes);
 
