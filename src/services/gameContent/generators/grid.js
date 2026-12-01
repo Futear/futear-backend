@@ -7,6 +7,7 @@ import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
 
 import { elapsedMs } from "../diagnostics/timing.js";
+import { isAchievementsEnabled } from "../../../config/gameFeatures.js";
 
 const GRID_SIZE = 3;
 
@@ -15,6 +16,14 @@ const MIN_GRID_PLAYER_POPULARITY = 5500;
 
 const MAX_GRID_ATTEMPTS = 50;
 const MAX_COLUMN_ATTEMPTS = 12;
+
+/* Limites explicitos del trabajo extra de seleccion:
+   - Combos de columnas evaluados por cada seleccion de filas.
+   - Maximo de entradas en los caches de interseccion
+     (clave fila|columna) usados por el prefiltro y por
+     buildCellData. */
+const MAX_COLUMN_COMBOS_PER_ROWS = 6;
+const MAX_CELL_CACHE_ENTRIES = 600;
 const GRID_DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const PRIORITY_CANDIDATE_RATIO = 0.35;
@@ -381,6 +390,13 @@ function getAchievementImportance(achievement) {
 }
 
 function isEligibleAchievement(achievement) {
+  /* Game feature OFF (default): el catalogo de logros se
+     considera vacio -> achievementsById / achievementNameIndex
+     sin entradas -> getAchievementIds y entityForMixed no
+     producen entidades achievement. Los jugadores NO se filtran
+     por logros: solo se excluyen los CRITERIOS achievement.
+     Ver src/config/gameFeatures.js. */
+  if (!isAchievementsEnabled()) return false;
   if (!achievement?._id) return false;
   if (achievement.enabled !== true) return false;
   if (achievement.needsReview === true) return false;
@@ -825,7 +841,7 @@ async function loadSharedSnapshot() {
         ),
       ]);
 
-    // Todos los jugadores se conservan, incluidos los de popularity < 1000.
+    // Todos los jugadores se conservan, incluidos los de popularity < 5500.
     // Se ordenan para priorizar a los más conocidos en las respuestas.
     const players = (rawPlayers || [])
       .filter((player) => player?._id)
@@ -1137,28 +1153,55 @@ function getModeData(snapshot, mode) {
 }
 
 /* =========================================================
-   INTERSECCIÓN ENTRE DOS ENTIDADES
+   POPULARIDAD MAXIMA DE UNA CELDA (PREFILTRO)
+
+   Recorre la interseccion una sola vez sin ordenar ni
+   deduplicar: el maximo de la interseccion coincide con el
+   primer elemento de la lista rankeada (orden descendente),
+   por lo que sirve para descartar anticipadamente columnas
+   que no cruzan las tres filas o que no alcanzan
+   MIN_GRID_PLAYER_POPULARITY en alguna celda.
+
+   El resultado se cachea por (fila|columna) con un limite
+   explicito de entradas; es valido durante toda la busqueda
+   porque solo depende de los datos, no del intento.
 ========================================================= */
 
-function hasIntersection(row, col, entityPlayersIndex) {
+function getCellTopPopularity(row, col, entityPlayersIndex, cache) {
+  const key = `${normalizeId(row.value)}|${normalizeId(col.value)}`;
+
+  if (cache.has(key)) {
+    return cache.get(key);
+  }
+
   const rowEntry = entityPlayersIndex.get(normalizeId(row.value));
 
   const colEntry = entityPlayersIndex.get(normalizeId(col.value));
 
-  if (!rowEntry || !colEntry) return false;
+  let top = null;
 
-  const smaller =
-    rowEntry.players.length <= colEntry.players.length ? rowEntry : colEntry;
+  if (rowEntry && colEntry) {
+    const smaller =
+      rowEntry.players.length <= colEntry.players.length ? rowEntry : colEntry;
 
-  const other = smaller === rowEntry ? colEntry : rowEntry;
+    const other = smaller === rowEntry ? colEntry : rowEntry;
 
-  for (const player of smaller.players) {
-    if (other.playerIds.has(normalizeId(player._id))) {
-      return true;
+    for (const player of smaller.players) {
+      if (other.playerIds.has(normalizeId(player._id))) {
+        const popularity = getPopularity(player);
+
+        if (top === null || popularity > top) {
+          top = popularity;
+        }
+      }
     }
   }
 
-  return false;
+  if (cache.size < MAX_CELL_CACHE_ENTRIES) {
+    cache.set(key, top);
+  }
+
+  return top;
 }
 
 /* =========================================================
@@ -1361,24 +1404,36 @@ function hasDistinctSolution(cells) {
 
    Una grilla solo se acepta si:
    1. Las nueve celdas tienen jugadores.
-   2. El más popular de cada celda tiene popularity >= 1000.
+   2. El más popular de cada celda tiene popularity >= 5500
+      (MIN_GRID_PLAYER_POPULARITY).
    3. Las listas no tienen IDs duplicados.
    4. Las listas están ordenadas por popularidad.
    5. Cada lista contiene como máximo 50 jugadores.
    6. Existe una solución con nueve jugadores distintos.
 ========================================================= */
 
-function buildCellData(rows, cols, entityPlayersIndex) {
+function buildCellData(rows, cols, entityPlayersIndex, rankedCache) {
   const allCells = [];
   const validPlayers = {};
 
   for (let row = 0; row < GRID_SIZE; row++) {
     for (let col = 0; col < GRID_SIZE; col++) {
-      const candidates = getRankedCellCandidates(
-        rows[row],
-        cols[col],
-        entityPlayersIndex,
-      );
+      /* Reutiliza la interseccion ya rankeada para esta
+         pareja fila|columna en vez de recalcularla. */
+      const cacheKey = `${normalizeId(rows[row].value)}|${normalizeId(cols[col].value)}`;
+      let candidates = rankedCache.get(cacheKey);
+
+      if (candidates === undefined) {
+        candidates = getRankedCellCandidates(
+          rows[row],
+          cols[col],
+          entityPlayersIndex,
+        );
+
+        if (rankedCache.size < MAX_CELL_CACHE_ENTRIES) {
+          rankedCache.set(cacheKey, candidates);
+        }
+      }
 
       // Ningún cuadrante puede quedar vacío.
       if (!candidates.length) {
@@ -1484,6 +1539,12 @@ async function generateGridContent({ context, scopeId, gameType }) {
 
   const searchStartedAt = Date.now();
 
+  /* Caches de interseccion fila|columna: compartidos entre
+     los intentos y los combos de columnas (ambos con limite
+     explicito de entradas). */
+  const topPopularityCache = new Map();
+  const rankedCellCache = new Map();
+
   for (let attempt = 0; attempt < MAX_GRID_ATTEMPTS; attempt++) {
     const rows = selectRows(candidates, mode);
 
@@ -1493,54 +1554,95 @@ async function generateGridContent({ context, scopeId, gameType }) {
 
     const rowIds = new Set(rows.map((entity) => normalizeId(entity.value)));
 
-    const compatibleCols = [];
+    /* Prefiltro de columnas: solo se conservan las que
+       cruzan las tres filas Y alcanzan el umbral de
+       popularidad en las tres celdas. Una columna que no
+       cumple esto haria fallar buildCellData igual, asi que
+       se descarta antes de evaluar combos. */
+    const viableCols = [];
 
     for (const col of candidates) {
       const colId = normalizeId(col.value);
 
       if (rowIds.has(colId)) continue;
 
-      // Cada columna debe cruzarse con las tres filas.
-      if (
-        hasIntersection(rows[0], col, entityPlayersIndex) &&
-        hasIntersection(rows[1], col, entityPlayersIndex) &&
-        hasIntersection(rows[2], col, entityPlayersIndex)
-      ) {
-        compatibleCols.push(col);
+      let viable = true;
+
+      for (const row of rows) {
+        const top = getCellTopPopularity(
+          row,
+          col,
+          entityPlayersIndex,
+          topPopularityCache,
+        );
+
+        if (top === null || top < MIN_GRID_PLAYER_POPULARITY) {
+          viable = false;
+          break;
+        }
+      }
+
+      if (viable) {
+        viableCols.push(col);
       }
     }
 
-    if (compatibleCols.length < GRID_SIZE) {
+    if (viableCols.length < GRID_SIZE) {
       continue;
     }
 
-    const cols = selectColumns(compatibleCols, rows, mode);
+    /* Varias combinaciones de columnas por seleccion de filas:
+       una fila valida no se descarta por un solo combo
+       fallido (p. ej. sin solucion con nueve jugadores
+       distintos). El trabajo extra esta limitado por
+       MAX_COLUMN_COMBOS_PER_ROWS. */
+    let cols = null;
+    let validPlayers = null;
 
-    if (!cols || cols.length !== GRID_SIZE) {
-      continue;
-    }
+    for (
+      let combo = 0;
+      combo < MAX_COLUMN_COMBOS_PER_ROWS && !validPlayers;
+      combo++
+    ) {
+      const comboCols = selectColumns(viableCols, rows, mode);
 
-    // Verificación defensiva del límite de tipos en mixto.
-    if (mode === "mixed") {
-      const typeCounts = new Map();
-
-      for (const entity of [...rows, ...cols]) {
-        typeCounts.set(entity.type, (typeCounts.get(entity.type) || 0) + 1);
+      if (!comboCols || comboCols.length !== GRID_SIZE) {
+        break;
       }
 
-      const exceedsTypeLimit = [...typeCounts.values()].some(
-        (count) => count > MIXED_MAX_PER_TYPE,
+      // Verificación defensiva del límite de tipos en mixto.
+      if (mode === "mixed") {
+        const typeCounts = new Map();
+
+        for (const entity of [...rows, ...comboCols]) {
+          typeCounts.set(entity.type, (typeCounts.get(entity.type) || 0) + 1);
+        }
+
+        const exceedsTypeLimit = [...typeCounts.values()].some(
+          (count) => count > MIXED_MAX_PER_TYPE,
+        );
+
+        if (exceedsTypeLimit) {
+          continue;
+        }
+      }
+
+      // Comprueba popularidad por celda y solución sin repetir
+      // jugadores (reutiliza intersecciones cacheadas).
+      const comboPlayers = buildCellData(
+        rows,
+        comboCols,
+        entityPlayersIndex,
+        rankedCellCache,
       );
 
-      if (exceedsTypeLimit) {
-        continue;
+      if (comboPlayers) {
+        cols = comboCols;
+        validPlayers = comboPlayers;
       }
     }
 
-    // Comprueba popularidad por celda y solución sin repetir jugadores.
-    const validPlayers = buildCellData(rows, cols, entityPlayersIndex);
-
-    if (!validPlayers) {
+    if (!cols || !validPlayers) {
       continue;
     }
 
@@ -1563,7 +1665,7 @@ async function generateGridContent({ context, scopeId, gameType }) {
     );
 
     // Popularidad del jugador más popular de cada cuadrante.
-    // El menor de estos nueve valores debe ser >= 1000.
+    // El menor de estos nueve valores debe ser >= 5500.
     const topPopularityPerCell = Object.fromEntries(
       Object.entries(validPlayers).map(([key, players]) => [
         key,

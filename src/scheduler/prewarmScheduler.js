@@ -281,12 +281,16 @@ export function isBatchResponseComplete({
   return expectedGames.every((game) => Boolean(data[game.gameType]));
 }
 
-async function fetchWithTimeout(url, timeoutMs, fetchImpl) {
+async function fetchWithTimeout(url, timeoutMs, fetchImpl, headers = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+  const options = headers
+    ? { signal: controller.signal, headers }
+    : { signal: controller.signal };
+
   try {
-    return await fetchImpl(url, { signal: controller.signal });
+    return await fetchImpl(url, options);
   } finally {
     clearTimeout(timer);
   }
@@ -307,6 +311,19 @@ export function createPrewarmScheduler({
   batchTimeoutMs = PREWARM_BATCH_TIMEOUT_MS,
 } = {}) {
   const enabled = env.PREWARM_ENABLED === "true";
+
+  /* Token interno del batch (mismo secreto que exige el
+     backend en X-Futear-Internal). El pre-warm llama por
+     loopback al MISMO endpoint, asi que debe autenticarse
+     igual que los Workers. Sin token configurado no se
+     envia header: el backend responde 401/503 y el
+     scheduler lo reporta como batch incompleto (visible,
+     no silencioso). Nunca se registra el valor. */
+  const internalToken =
+    typeof env.CONTENT_INTERNAL_TOKEN === "string"
+      ? env.CONTENT_INTERNAL_TOKEN
+      : "";
+
   /* Errores de configuracion: con alguno presente el
      scheduler queda INACTIVO (startPrewarmScheduler no lo
      arranca y tick no corre). Se acumulan para reportar
@@ -447,7 +464,14 @@ export function createPrewarmScheduler({
     let response;
 
     try {
-      response = await fetchWithTimeout(url, batchTimeoutMs, fetchImpl);
+      response = await fetchWithTimeout(
+        url,
+        batchTimeoutMs,
+        fetchImpl,
+        internalToken.trim() !== ""
+          ? { Accept: "application/json", "X-Futear-Internal": internalToken }
+          : { Accept: "application/json" },
+      );
     } catch (err) {
       const reason = err?.name === "AbortError" ? "timeout" : "network error";
 

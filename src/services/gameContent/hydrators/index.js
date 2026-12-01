@@ -8,6 +8,7 @@ import { hydrateWordlePlayer } from "./wordle/hydrateWordlePlayer.js";
 import { hydrateTop } from "./top/hydrateTop.js";
 
 import { hydrateCareer } from "./career/hydrateCareer.js";
+import { hydrateOrderCareer } from "./orderCareer/hydrateOrderCareer.js";
 
 import { hydrateConnections } from "./connections/hydrateConnections.js";
 
@@ -26,6 +27,7 @@ const HYDRATORS = {
   top: hydrateTop,
 
   career: hydrateCareer,
+  "order-career": hydrateOrderCareer,
 
   connections: hydrateConnections,
 

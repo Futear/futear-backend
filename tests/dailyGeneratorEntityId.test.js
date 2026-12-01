@@ -71,7 +71,7 @@ Club.find = () =>
    1. BINGO EN CONTEXTO CLUB: TRANSMISION DE entityId
    ========================================================= */
 
-test("bingo club: con entityId transmitido, el generador matchea el club REAL y avanza de fase", async () => {
+test("bingo club: entityId identifica el club REAL y rechaza un pool insuficiente", async () => {
   await assert.rejects(
     generateGameContent({
       gameType: "bingo",
@@ -81,18 +81,29 @@ test("bingo club: con entityId transmitido, el generador matchea el club REAL y 
     }),
     (err) => {
       assert.ok(err instanceof Error);
+
       assert.ok(
         !err.message.includes("requiere entityId"),
-        "no debe fallar por entityId ausente cuando el dispatcher lo transmite",
+        "entityId debe llegar correctamente al generador",
       );
+
       assert.ok(
         !err.message.includes("No se encontró el club"),
-        "el club buscado es el entityId transmitido (matchea el snapshot), no el scopeId",
+        "el club debe resolverse mediante entityId, no scopeId",
       );
-      assert.ok(
-        err.message.includes("No se pudo generar una grilla"),
-        "llego a la fase de grilla (datos insuficientes por stub): el fallo es de DATA, no de identidad del scope",
+
+      assert.match(
+        err.message,
+        /No hay suficientes jugadores con pasado en/,
+        "un club sin jugadores elegibles debe fallar de forma controlada",
       );
+
+      assert.match(
+        err.message,
+        /0\/9/,
+        "el snapshot vacío debe producir cero jugadores elegibles",
+      );
+
       return true;
     },
   );

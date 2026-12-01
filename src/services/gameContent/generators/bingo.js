@@ -7,6 +7,7 @@ import Competition from "../../../models/Competition.js";
 import Achievement from "../../../models/Achievement.js";
 
 import { elapsedMs } from "../diagnostics/timing.js";
+import { isAchievementsEnabled } from "../../../config/gameFeatures.js";
 
 const GRID_SIZE = 3;
 const TOTAL_CELLS = GRID_SIZE * GRID_SIZE;
@@ -1696,8 +1697,15 @@ async function loadSnapshot() {
 
     const allHighImportanceAchievements = rawAchievementCatalog || [];
 
-    const achievements =
-      allHighImportanceAchievements.filter(isAchievementEnabled);
+    /* Game feature OFF (default): catalogo logros vacio ->
+       achievementsById / achievementNameIndex sin entradas ->
+       getPlayerAchievementMatches no matchea -> sin objetivos
+       de categoria achievement en la grilla. Los jugadores NO
+       se filtran por logros incompletos. Ver
+       src/config/gameFeatures.js. */
+    const achievements = isAchievementsEnabled()
+      ? allHighImportanceAchievements.filter(isAchievementEnabled)
+      : [];
 
     const achievementsById = new Map(
       achievements
@@ -2036,6 +2044,25 @@ export async function generateBingoContent({ context, scopeId, entityId }) {
     }
 
     scopeClubName = scopeClub.name;
+
+    // Restringir todo el Bingo a jugadores que hayan
+    // pertenecido al club identificado por entityId.
+    // No modificar el snapshot compartido.
+    generationSnapshot = {
+      ...snapshot,
+      players: filterPlayersByClub(
+        snapshot.players,
+        snapshot.clubsById,
+        scopeClubId,
+      ),
+    };
+
+    if (generationSnapshot.players.length < TOTAL_CELLS) {
+      throw new Error(
+        `[Bingo] No hay suficientes jugadores con pasado en ${scopeClubName} ` +
+          `(${generationSnapshot.players.length}/${TOTAL_CELLS}).`,
+      );
+    }
   }
 
   /* ---------------- OBJETIVOS ---------------- */

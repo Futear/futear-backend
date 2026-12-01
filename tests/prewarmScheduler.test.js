@@ -819,3 +819,81 @@ test("startPrewarmScheduler: configuracion invalida no arranca el scheduler", ()
     errors[0].meta.errors.some((error) => error.includes("PREWARM_HOUR")),
   );
 });
+
+/* =========================================================
+   TOKEN INTERNO DEL BATCH (X-Futear-Internal)
+========================================================= */
+
+const INTERNAL_TOKEN_TEST = "token-solo-para-tests-0123456789abcdef";
+
+test("el batch del pre-warm envia X-Futear-Internal cuando el token esta configurado", async () => {
+  const mock = createFetchMock();
+
+  const { scheduler } = createScheduler({
+    startMs: AT_2330,
+    fetch: mock,
+    env: { CONTENT_INTERNAL_TOKEN: INTERNAL_TOKEN_TEST },
+  });
+
+  await scheduler.tick();
+
+  assert.equal(mock.calls.length, 2);
+
+  /* Manifiesto (frontend): NO lleva el token interno. */
+  assert.equal(
+    mock.calls[0].opts.headers?.["X-Futear-Internal"],
+    undefined,
+  );
+
+  /* Batch (loopback al backend): SI lleva el token. */
+  const batchCall = mock.calls[1];
+
+  assert.equal(
+    batchCall.opts.headers["X-Futear-Internal"],
+    INTERNAL_TOKEN_TEST,
+  );
+  assert.equal(batchCall.opts.headers.Accept, "application/json");
+});
+
+test("sin CONTENT_INTERNAL_TOKEN no se envia X-Futear-Internal", async () => {
+  const mock = createFetchMock();
+  const { scheduler } = createScheduler({ startMs: AT_2330, fetch: mock });
+
+  await scheduler.tick();
+
+  assert.equal(mock.calls.length, 2);
+
+  const batchCall = mock.calls[1];
+
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      batchCall.opts.headers,
+      "X-Futear-Internal",
+    ),
+    false,
+  );
+});
+
+test("token vacio o solo espacios no se envia (sin header vacio)", async () => {
+  for (const token of ["", "   "]) {
+    const mock = createFetchMock();
+
+    const { scheduler } = createScheduler({
+      startMs: AT_2330,
+      fetch: mock,
+      env: { CONTENT_INTERNAL_TOKEN: token },
+    });
+
+    await scheduler.tick();
+
+    assert.equal(mock.calls.length, 2);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        mock.calls[1].opts.headers,
+        "X-Futear-Internal",
+      ),
+      false,
+      JSON.stringify(token),
+    );
+  }
+});

@@ -21,3 +21,4 @@ coverage/
 .railway
 
 npm-debug.log*
+/players-futcuervo.json
