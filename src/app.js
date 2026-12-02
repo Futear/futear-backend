@@ -6,7 +6,6 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import compression from "compression";
 
-import connectDB from "./config/db.js";
 
 import gameContentRoutes from "./routes/gameContentRoutes.js";
 import datasetsRoutes from "./routes/datasetsRoutes.js";
@@ -17,7 +16,6 @@ import { createEmergencyRateLimiter } from "./middleware/rateLimit.js";
 
 const app = express();
 
-connectDB();
 
 app.set("trust proxy", 1);
 

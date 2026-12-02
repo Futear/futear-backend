@@ -1,15 +1,12 @@
-import app from "./src/app.js";
-import { startPrewarmScheduler } from "./src/scheduler/prewarmScheduler.js";
+import { startServer } from "./src/server.js";
 
-const PORT = process.env.PORT || 5000;
-
-app.listen(PORT, () => {
-  console.log(`✅ Servidor corriendo en puerto ${PORT}`);
-
-  /* Pre-generacion diaria (pre-warm). DESACTIVADA por
-     defecto: solo corre con PREWARM_ENABLED === "true".
-     Se inicia dentro del callback de listen para que el
-     loopback HTTP usado por el scheduler ya este
-     disponible. */
-  startPrewarmScheduler({ port: PORT });
+/* Arranque en dos fases (ver src/server.js):
+   1) conectar a MongoDB;
+   2) recien entonces app.listen().
+   Cualquier fallo de conexion o de puerto => error explicito
+   y proceso con codigo != 0: el backend nunca queda
+   "aparentemente operativo" sin MongoDB. */
+startServer().catch((error) => {
+  console.error("❌ No se pudo iniciar el servidor:", error.message);
+  process.exit(1);
 });
